@@ -83,10 +83,6 @@ jobs:
         env:
           PGPASSWORD: sika_dev_password
         run: |
-          if [ -f test_schema.sql ]; then
-            createdb -h localhost -U sika sika_schema_test
-            psql -h localhost -U sika -d sika_schema_test -v ON_ERROR_STOP=1 -f migrations/0001_sika_schema.sql
-            psql -h localhost -U sika -d sika_schema_test -v ON_ERROR_STOP=1 -f test_schema.sql
-          else
-            echo "WARNING: test_schema.sql not found in repository root; skipping schema test suite."
-          fi
+          createdb -h localhost -U sika sika_schema_test
+          psql -h localhost -U sika -d sika_schema_test -v ON_ERROR_STOP=1 -f migrations/0001_sika_schema.sql
+          psql -h localhost -U sika -d sika_schema_test -v ON_ERROR_STOP=1 -f test_schema.sql
