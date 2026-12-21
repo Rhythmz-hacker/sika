@@ -1,0 +1,17 @@
+import 'reflect-metadata';
+import { NestFactory } from '@nestjs/core';
+import { AppModule } from './app.module.js';
+import { loadConfig } from './config.js';
+
+async function bootstrap() {
+  const config = loadConfig();
+  const app = await NestFactory.create(AppModule);
+  app.enableShutdownHooks();
+  await app.listen(config.port);
+  console.log(`Sika API listening on port ${config.port}`);
+}
+
+bootstrap().catch((err) => {
+  console.error('Failed to start Sika API:', err);
+  process.exit(1);
+});
