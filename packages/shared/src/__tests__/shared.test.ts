@@ -30,11 +30,23 @@ describe('money helpers', () => {
     expect(formatMinor(-1250n, 'USD')).toBe('-$12.50');
   });
 
-  it('calculates fees with min and cap in integer pesewas', () => {
+  it('calculates fees with round-half-up, fixed, min, and cap in integer pesewas', () => {
     const rule = { percentBps: 195, fixedMinor: 0n, minMinor: 10n, capMinor: 20000n };
     expect(calculateFeeMinor(10000n, rule)).toBe(195n); // 1.95% of 100.00 = 1.95
     expect(calculateFeeMinor(100n, rule)).toBe(10n); // min fee
     expect(calculateFeeMinor(5000000n, rule)).toBe(20000n); // capped at ₵200.00
+
+    // Exact round-half-up boundary (50 bps = 0.50%):
+    // 100 * 50 / 10000 = 0.50 -> rounds UP to 1
+    // 99 * 50 / 10000 = 0.495 -> rounds DOWN to 0
+    const halfUpRule = { percentBps: 50, fixedMinor: 0n, minMinor: 0n, capMinor: null };
+    expect(calculateFeeMinor(100n, halfUpRule)).toBe(1n);
+    expect(calculateFeeMinor(99n, halfUpRule)).toBe(0n);
+
+    // Fixed fee + min + cap
+    const fixedRule = { percentBps: 150, fixedMinor: 50n, minMinor: 100n, capMinor: 500n };
+    expect(calculateFeeMinor(1000n, fixedRule)).toBe(100n); // 15 + 50 = 65 -> clamped to min 100
+    expect(calculateFeeMinor(100000n, fixedRule)).toBe(500n); // 1500 + 50 = 1550 -> capped at 500
   });
 });
 

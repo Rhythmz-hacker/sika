@@ -6,7 +6,10 @@ import pg from 'pg';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const migrationsDir = path.resolve(__dirname, '../migrations');
 
-const databaseUrl = process.env.DATABASE_URL ?? 'postgresql://sika:sika_dev_password@localhost:5432/sika';
+const databaseUrl =
+  process.env.MIGRATION_DATABASE_URL ??
+  process.env.DATABASE_URL ??
+  'postgresql://sika:sika_dev_password@localhost:5432/sika';
 
 async function main() {
   const client = new pg.Client({ connectionString: databaseUrl });

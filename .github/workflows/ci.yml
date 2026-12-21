@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sika
+          POSTGRES_PASSWORD: sika_dev_password
+          POSTGRES_DB: sika
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U sika -d sika"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build & Typecheck
+        run: pnpm build && pnpm typecheck
+
+      - name: Run database migrations (owner role)
+        env:
+          MIGRATION_DATABASE_URL: postgresql://sika:sika_dev_password@localhost:5432/sika
+        run: pnpm db:migrate
+
+      - name: Run tests (least-privilege sika_app role)
+        env:
+          DATABASE_URL: postgresql://sika_app:sika_app_dev_password@localhost:5432/sika
+          REDIS_URL: redis://localhost:6379
+        run: pnpm test
+
+      - name: Verify sika_app least-privilege permissions
+        env:
+          PGPASSWORD: sika_app_dev_password
+        run: |
+          if psql -h localhost -U sika_app -d sika -c "DROP TABLE sika.currencies;" 2>/dev/null; then
+            echo "ERROR: sika_app was able to DROP a table!"
+            exit 1
+          fi
+          if psql -h localhost -U sika_app -d sika -c "ALTER TABLE sika.currencies ADD COLUMN x text;" 2>/dev/null; then
+            echo "ERROR: sika_app was able to ALTER a table!"
+            exit 1
+          fi
+          if psql -h localhost -U sika_app -d sika -c "TRUNCATE TABLE sika.currencies;" 2>/dev/null; then
+            echo "ERROR: sika_app was able to TRUNCATE a table!"
+            exit 1
+          fi
+          echo "Least-privilege check passed."
+
+      - name: Run test_schema.sql against a fresh database
+        env:
+          PGPASSWORD: sika_dev_password
+        run: |
+          if [ -f test_schema.sql ]; then
+            createdb -h localhost -U sika sika_schema_test
+            psql -h localhost -U sika -d sika_schema_test -v ON_ERROR_STOP=1 -f migrations/0001_sika_schema.sql
+            psql -h localhost -U sika -d sika_schema_test -v ON_ERROR_STOP=1 -f test_schema.sql
+          else
+            echo "WARNING: test_schema.sql not found in repository root; skipping schema test suite."
+          fi

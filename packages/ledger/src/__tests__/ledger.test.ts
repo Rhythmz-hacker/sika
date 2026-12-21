@@ -20,6 +20,45 @@ describe('LedgerService (Postgres integration)', () => {
     await pool.end();
   });
 
+  it('ensureAccount creates ledger_balances row at 0 in the same transaction', async () => {
+    const orgId = randomUUID();
+    await withTransaction(pool, async (client) => {
+      const acct = await ledger.ensureAccount(client, {
+        ownerType: 'organization',
+        ownerId: orgId,
+        purpose: 'available',
+        currency: 'GHS',
+        livemode: false,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: `Zero Balance Check ${orgId}`,
+      });
+
+      const balRow = await client.query(
+        'SELECT balance_minor, version FROM ledger_balances WHERE account_id = $1',
+        [acct.id],
+      );
+      expect(balRow.rowCount).toBe(1);
+      expect(balRow.rows[0]!.balance_minor).toBe('0');
+      expect(balRow.rows[0]!.version).toBe('0');
+    });
+  });
+
+  it('has platform and pool ledger accounts seeded for both livemode=true and livemode=false', async () => {
+    const res = await pool.query(
+      `SELECT owner_type, purpose, currency, livemode
+       FROM sika.ledger_accounts
+       WHERE owner_type IN ('bank_pool', 'platform')
+         AND currency = 'GHS'
+       ORDER BY owner_type, purpose, livemode`,
+    );
+    const keys = res.rows.map((r) => `${r.owner_type}:${r.purpose}:${r.livemode}`);
+    expect(keys).toContain('bank_pool:pool:false');
+    expect(keys).toContain('bank_pool:pool:true');
+    expect(keys).toContain('platform:fees_revenue:false');
+    expect(keys).toContain('platform:fees_revenue:true');
+  });
+
   it('creates accounts idempotently and posts a balanced payment capture with idempotent replay', async () => {
     const orgId = randomUUID();
     const paymentId = randomUUID();
