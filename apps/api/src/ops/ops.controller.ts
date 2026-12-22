@@ -2,20 +2,25 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Get,
   HttpCode,
   Inject,
   NotFoundException,
   Param,
+  Patch,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
 import type pg from 'pg';
 import type { Request } from 'express';
 import { LedgerService, withTransaction } from '@sika/ledger';
+import type { CurrencyCode } from '@sika/shared';
 import type { AuthenticatedUser } from '../auth/auth.types.js';
 import { CurrentUser, JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { PG_POOL } from '../database/database.module.js';
+import { OpsService } from './ops.service.js';
 import { PlatformRoleGuard, RequirePlatformRoles } from './platform-role.guard.js';
 
 @Controller('v1/ops')
@@ -24,6 +29,7 @@ export class OpsController {
   constructor(
     @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(LedgerService) private readonly ledger: LedgerService,
+    @Inject(OpsService) private readonly ops: OpsService,
   ) {}
 
   @Post('organizations/:orgId/kyc-decision')
@@ -118,5 +124,166 @@ export class OpsController {
         organizationStatus: nextOrgStatus,
       };
     });
+  }
+
+  @Get('providers/health')
+  @RequirePlatformRoles('risk_analyst', 'finance_ops', 'ops_admin', 'super_admin')
+  getProviderHealth() {
+    return this.ops.getProviderHealth();
+  }
+
+  @Get('routing-rules')
+  @RequirePlatformRoles('risk_analyst', 'finance_ops', 'ops_admin', 'super_admin')
+  listRoutingRules() {
+    return this.ops.listRoutingRules();
+  }
+
+  @Patch('routing-rules/:ruleId')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  updateRoutingRule(
+    @Param('ruleId') ruleId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { priority?: number; trafficPercent?: number; active?: boolean },
+    @Req() req: Request,
+  ) {
+    return this.ops.updateRoutingRule(
+      ruleId,
+      actor.userId,
+      body,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Get('review-cases')
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  listReviewCases(@Query('status') status?: string) {
+    return this.ops.listReviewCases(status ?? 'open');
+  }
+
+  @Post('review-cases/:caseId/decide')
+  @HttpCode(200)
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  decideReviewCase(
+    @Param('caseId') caseId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { decision: 'approved' | 'blocked' | 'escalated'; note?: string },
+    @Req() req: Request,
+  ) {
+    return this.ops.decideReviewCase(
+      caseId,
+      actor.userId,
+      body.decision,
+      body.note,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Get('reconciliation/runs')
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  listReconRuns() {
+    return this.ops.listReconRuns();
+  }
+
+  @Get('reconciliation/runs/:runId/items')
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  getReconItems(@Param('runId') runId: string) {
+    return this.ops.getReconItems(runId);
+  }
+
+  @Post('reconciliation/runs')
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  runReconciliation(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body()
+    body: {
+      providerCode: string;
+      kind?: 'intraday' | 'end_of_day';
+      periodStart: string;
+      periodEnd: string;
+      livemode?: boolean;
+      lines: Array<{
+        providerReference: string;
+        amountMinor: number | string;
+        feeMinor?: number | string;
+        currency?: string;
+        status?: string;
+        occurredAt?: string;
+      }>;
+    },
+    @Req() req: Request,
+  ) {
+    return this.ops.runReconciliation(
+      actor.userId,
+      body,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Post('reconciliation/items/:itemId/resolve')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  resolveReconItem(
+    @Param('itemId') itemId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { resolution: 'manual_fixed' | 'written_off' | 'escalated'; note?: string },
+    @Req() req: Request,
+  ) {
+    return this.ops.resolveReconItem(
+      itemId,
+      actor.userId,
+      body.resolution,
+      body.note,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Get('settlements')
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  listSettlementsAndPayouts() {
+    return this.ops.listSettlementsAndPayouts();
+  }
+
+  @Post('settlements/run')
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  runSettlementBatch(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body()
+    body: {
+      organizationId: string;
+      currency?: CurrencyCode;
+      livemode?: boolean;
+      periodStart: string;
+      periodEnd: string;
+    },
+    @Req() req: Request,
+  ) {
+    return this.ops.runSettlementBatch(
+      actor.userId,
+      body,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Post('payouts/:payoutId/approve')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  approvePayout(
+    @Param('payoutId') payoutId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { livemode?: boolean },
+    @Req() req: Request,
+  ) {
+    return this.ops.approvePayout(
+      payoutId,
+      actor.userId,
+      body?.livemode ?? true,
+      req.ip,
+      req.headers['user-agent'],
+    );
   }
 }
