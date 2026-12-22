@@ -1,0 +1,406 @@
+import type pg from 'pg';
+import { LedgerService, withTransaction } from '@sika/ledger';
+import { SandboxAggregatorAdapter, type PaymentProviderAdapter } from '@sika/providers';
+import {
+  decryptField,
+  signHmacSha256,
+  toMinorUnits,
+  type CurrencyCode,
+} from '@sika/shared';
+
+const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+
+export class WorkerService {
+  private readonly ledger = new LedgerService();
+  private readonly adapters: Map<string, PaymentProviderAdapter>;
+
+  constructor(
+    private readonly appPool: pg.Pool,
+    private readonly migrationPool: pg.Pool | null,
+    private readonly encryptionKeyHex: string,
+  ) {
+    const sandbox = new SandboxAggregatorAdapter();
+    this.adapters = new Map<string, PaymentProviderAdapter>([
+      ['SandboxAggregatorAdapter', sandbox],
+      ['sandbox_aggregator', sandbox],
+    ]);
+  }
+
+  /**
+   * 1. Callback sweeper: reprocess provider_callbacks where processed_at IS NULL and > 30s old.
+   */
+  async sweepStuckCallbacks(): Promise<number> {
+    const due = await this.appPool.query(
+      `SELECT id FROM sika.provider_callbacks
+       WHERE processed_at IS NULL
+         AND signature_valid = true
+         AND received_at < now() - interval '30 seconds'
+       ORDER BY received_at ASC
+       LIMIT 50`,
+    );
+
+    let processed = 0;
+    for (const row of due.rows) {
+      const callbackId = String(row.id);
+      await withTransaction(this.appPool, async (client) => {
+        const cbRes = await client.query(
+          `SELECT cb.*, p.adapter_class, p.name AS provider_name
+           FROM provider_callbacks cb
+           JOIN providers p ON p.id = cb.provider_id
+           WHERE cb.id = $1 AND cb.processed_at IS NULL
+           FOR UPDATE OF cb SKIP LOCKED`,
+          [callbackId],
+        );
+        if (cbRes.rowCount === 0) return;
+
+        const cb = cbRes.rows[0]!;
+        const adapter = this.adapters.get(cb.adapter_class as string);
+        if (!adapter) return;
+        const parsed = adapter.parseCallback(cb.body as Record<string, unknown>);
+
+        const attemptRes = await client.query(
+          `SELECT id, payment_id FROM payment_attempts
+           WHERE provider_id = $1 AND provider_reference = $2`,
+          [cb.provider_id, parsed.providerReference],
+        );
+        if (attemptRes.rowCount === 0) {
+          await client.query(
+            `UPDATE provider_callbacks SET processed_at = now(), processing_error = 'payment_attempt not found' WHERE id = $1`,
+            [callbackId],
+          );
+          processed++;
+          return;
+        }
+
+        const attempt = attemptRes.rows[0]!;
+        const payRes = await client.query(`SELECT * FROM payments WHERE id = $1 FOR UPDATE`, [
+          attempt.payment_id,
+        ]);
+        const payment = payRes.rows[0]!;
+
+        if (parsed.status === 'succeeded') {
+          const amountMinor = toMinorUnits(payment.amount_minor as string);
+          if (
+            (parsed.amountMinor !== undefined && parsed.amountMinor !== amountMinor) ||
+            (parsed.currency !== undefined && parsed.currency !== (payment.currency as string))
+          ) {
+            await client.query(
+              `UPDATE provider_callbacks SET processed_at = now(), processing_error = 'Callback amount/currency mismatch' WHERE id = $1`,
+              [callbackId],
+            );
+            processed++;
+            return;
+          }
+
+          if (payment.status !== 'succeeded') {
+            await client.query(`UPDATE payments SET status = 'succeeded' WHERE id = $1`, [
+              payment.id,
+            ]);
+            await client.query(
+              `UPDATE payment_attempts SET status = 'succeeded', completed_at = COALESCE(completed_at, now()) WHERE id = $1`,
+              [attempt.id],
+            );
+          }
+
+          const feeMinor = toMinorUnits(payment.fee_minor as string);
+          const netMinor = amountMinor - feeMinor;
+          const currency = payment.currency as CurrencyCode;
+          const livemode = payment.livemode as boolean;
+
+          const clearing = await this.ledger.ensureAccount(client, {
+            ownerType: 'provider',
+            ownerId: cb.provider_id as string,
+            purpose: 'provider_clearing',
+            currency,
+            livemode,
+            normalBalance: 'debit',
+            allowNegative: true,
+            name: `${livemode ? 'Live' : 'Sandbox'} Clearing: ${cb.provider_name as string}`,
+          });
+          const merchantPending = await this.ledger.ensureAccount(client, {
+            ownerType: 'organization',
+            ownerId: payment.organization_id as string,
+            purpose: 'pending',
+            currency,
+            livemode,
+            normalBalance: 'credit',
+            allowNegative: false,
+            name: `Org ${payment.organization_id as string} (${livemode ? 'live' : 'test'} pending)`,
+          });
+          const platformFees = await this.ledger.ensureAccount(client, {
+            ownerType: 'platform',
+            ownerId: null,
+            purpose: 'fees_revenue',
+            currency,
+            livemode,
+            normalBalance: 'credit',
+            allowNegative: false,
+            name: `${livemode ? 'Live' : 'Sandbox'} Platform Fees Revenue (${currency})`,
+          });
+
+          const lines: Array<{ accountId: string; direction: 'debit' | 'credit'; amountMinor: bigint }> = [
+            { accountId: clearing.id, direction: 'debit', amountMinor },
+            { accountId: merchantPending.id, direction: 'credit', amountMinor: netMinor },
+          ];
+          if (feeMinor > 0n) {
+            lines.push({ accountId: platformFees.id, direction: 'credit', amountMinor: feeMinor });
+          }
+
+          await this.ledger.postJournal(client, {
+            type: 'payment_capture',
+            description: `Capture ${payment.reference as string}`,
+            currency,
+            livemode,
+            sourceType: 'payment',
+            sourceId: payment.id as string,
+            idempotencyKey: `payment:${payment.id as string}:capture`,
+            lines,
+          });
+        } else if (['initiated', 'requires_action', 'pending'].includes(payment.status as string)) {
+          await client.query(
+            `UPDATE payments SET status = 'failed', failure_code = $1, failure_message = $2 WHERE id = $3`,
+            [
+              parsed.failureCode ?? 'provider_failed',
+              parsed.failureMessage ?? 'Payment failed',
+              payment.id,
+            ],
+          );
+          await client.query(
+            `UPDATE payment_attempts SET status = 'failed', completed_at = COALESCE(completed_at, now()) WHERE id = $1`,
+            [attempt.id],
+          );
+        }
+
+        await client.query(`UPDATE provider_callbacks SET processed_at = now() WHERE id = $1`, [
+          callbackId,
+        ]);
+        processed++;
+      });
+    }
+
+    return processed;
+  }
+
+  /**
+   * 2. Payment expiry: moves timed-out prompts to 'expired'.
+   */
+  async expireTimedOutPayments(): Promise<number> {
+    return withTransaction(this.appPool, async (client) => {
+      const res = await client.query(
+        `UPDATE payments
+         SET status = 'expired', failure_code = 'pin_timeout', failure_message = 'Customer prompt expired'
+         WHERE status IN ('initiated', 'requires_action', 'pending')
+           AND expires_at IS NOT NULL
+           AND expires_at <= now()
+         RETURNING id`,
+      );
+      if (res.rowCount && res.rowCount > 0) {
+        const ids = res.rows.map((r) => r.id as string);
+        await client.query(
+          `UPDATE payment_attempts
+           SET status = 'timeout', completed_at = COALESCE(completed_at, now())
+           WHERE payment_id = ANY($1::uuid[]) AND status IN ('sent', 'pending')`,
+          [ids],
+        );
+      }
+      return res.rowCount ?? 0;
+    });
+  }
+
+  /**
+   * 3. Merchant webhook delivery: signs with Sika-Signature: t=...,v1=...,
+   *    exponential backoff up to 3 days, then marks gave_up and emails merchant.
+   */
+  async deliverDueWebhooks(): Promise<number> {
+    const dueRes = await this.appPool.query(
+      `SELECT id FROM sika.webhook_deliveries
+       WHERE status IN ('pending', 'failed')
+         AND next_attempt_at <= now()
+       ORDER BY next_attempt_at ASC
+       LIMIT 50`,
+    );
+
+    let handled = 0;
+    for (const row of dueRes.rows) {
+      const deliveryId = row.id as string;
+      const didRun = await withTransaction(this.appPool, async (client) => {
+        const res = await client.query(
+          `SELECT wd.*, we.url, we.signing_secret_ciphertext, we.organization_id,
+                  e.type AS event_type, e.payload AS event_payload, e.livemode,
+                  o.support_email, o.display_name
+           FROM webhook_deliveries wd
+           JOIN webhook_endpoints we ON we.id = wd.endpoint_id
+           JOIN events e ON e.id = wd.event_id
+           JOIN organizations o ON o.id = we.organization_id
+           WHERE wd.id = $1 AND wd.status IN ('pending', 'failed')
+           FOR UPDATE OF wd SKIP LOCKED`,
+          [deliveryId],
+        );
+        if (res.rowCount === 0) return false;
+        const d = res.rows[0]!;
+
+        const secret = decryptField(
+          d.signing_secret_ciphertext as Buffer,
+          this.encryptionKeyHex,
+        );
+        const bodyObj = {
+          id: d.event_id,
+          type: d.event_type,
+          livemode: d.livemode,
+          data: d.event_payload,
+        };
+        const bodyStr = JSON.stringify(bodyObj);
+        const timestamp = Math.floor(Date.now() / 1000);
+        const sig = signHmacSha256(`${timestamp}.${bodyStr}`, secret);
+        const signatureHeader = `t=${timestamp},v1=${sig}`;
+
+        let httpStatus: number | null = null;
+        let errorMsg: string | null = null;
+        let ok = false;
+
+        try {
+          const resp = await fetch(d.url as string, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Sika-Signature': signatureHeader,
+            },
+            body: bodyStr,
+            signal: AbortSignal.timeout(10000),
+          });
+          httpStatus = resp.status;
+          ok = resp.ok;
+          if (!ok) errorMsg = `HTTP ${resp.status}`;
+        } catch (err: unknown) {
+          errorMsg = err instanceof Error ? err.message : 'Network error';
+        }
+
+        if (ok) {
+          await client.query(
+            `UPDATE webhook_deliveries
+             SET status = 'delivered',
+                 attempt_count = attempt_count + 1,
+                 last_http_status = $1,
+                 last_error = NULL,
+                 delivered_at = now()
+             WHERE id = $2`,
+            [httpStatus, deliveryId],
+          );
+        } else {
+          const nextAttemptCount = Number(d.attempt_count) + 1;
+          const ageMs = Date.now() - new Date(d.created_at as string).getTime();
+
+          if (ageMs >= THREE_DAYS_MS) {
+            await client.query(
+              `UPDATE webhook_deliveries
+               SET status = 'gave_up',
+                   attempt_count = $1,
+                   last_http_status = $2,
+                   last_error = $3
+               WHERE id = $4`,
+              [nextAttemptCount, httpStatus, errorMsg, deliveryId],
+            );
+
+            const dest = (d.support_email as string | null) ?? 'merchant@sika.gh';
+            await client.query(
+              `INSERT INTO notifications
+                 (organization_id, channel, destination, template, variables)
+               VALUES ($1, 'email', $2, 'webhook_gave_up', $3::jsonb)`,
+              [
+                d.organization_id,
+                dest,
+                JSON.stringify({
+                  organizationName: d.display_name,
+                  eventId: d.event_id,
+                  eventType: d.event_type,
+                  endpointUrl: d.url,
+                  lastError: errorMsg,
+                }),
+              ],
+            );
+          } else {
+            const backoffSec = Math.min(21600, 30 * 2 ** (nextAttemptCount - 1));
+            await client.query(
+              `UPDATE webhook_deliveries
+               SET status = 'failed',
+                   attempt_count = $1,
+                   last_http_status = $2,
+                   last_error = $3,
+                   next_attempt_at = now() + make_interval(secs => $4)
+               WHERE id = $5`,
+              [nextAttemptCount, httpStatus, errorMsg, backoffSec, deliveryId],
+            );
+          }
+        }
+        return true;
+      });
+      if (didRun) handled++;
+    }
+    return handled;
+  }
+
+  /**
+   * 4. Monthly partitions for api_request_logs and audit_logs (connects with MIGRATION_DATABASE_URL).
+   */
+  async ensureMonthlyPartitions(referenceDate = new Date()): Promise<string[]> {
+    if (!this.migrationPool) {
+      throw new Error('MIGRATION_DATABASE_URL pool is required for monthly partition maintenance');
+    }
+
+    const created: string[] = [];
+    const tables = ['api_request_logs', 'audit_logs'] as const;
+
+    for (const offsetMonths of [0, 1]) {
+      const start = new Date(
+        Date.UTC(referenceDate.getUTCFullYear(), referenceDate.getUTCMonth() + offsetMonths, 1),
+      );
+      const end = new Date(
+        Date.UTC(
+          referenceDate.getUTCFullYear(),
+          referenceDate.getUTCMonth() + offsetMonths + 1,
+          1,
+        ),
+      );
+      const suffix = `${start.getUTCFullYear()}_${String(start.getUTCMonth() + 1).padStart(2, '0')}`;
+
+      for (const table of tables) {
+        const partName = `${table}_${suffix}`;
+        const exists = await this.migrationPool.query(
+          `SELECT 1 FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'sika' AND c.relname = $1`,
+          [partName],
+        );
+        if (exists.rowCount && exists.rowCount > 0) continue;
+
+        await this.migrationPool.query(
+          `CREATE TABLE IF NOT EXISTS sika.${partName}
+           PARTITION OF sika.${table}
+           FOR VALUES FROM ('${start.toISOString()}') TO ('${end.toISOString()}')`,
+        );
+        await this.migrationPool.query(
+          `GRANT SELECT, INSERT, UPDATE ON TABLE sika.${partName} TO sika_app`,
+        );
+        created.push(partName);
+      }
+    }
+
+    return created;
+  }
+
+  /**
+   * 5. Cleanup expired idempotency_keys and old otp_challenges (uses sika_app DELETE grants).
+   */
+  async cleanupExpiredRecords(): Promise<{ idempotencyKeys: number; otpChallenges: number }> {
+    const idemRes = await this.appPool.query(
+      `DELETE FROM sika.idempotency_keys WHERE expires_at <= now()`,
+    );
+    const otpRes = await this.appPool.query(
+      `DELETE FROM sika.otp_challenges WHERE expires_at < now() - interval '1 day'`,
+    );
+    return {
+      idempotencyKeys: idemRes.rowCount ?? 0,
+      otpChallenges: otpRes.rowCount ?? 0,
+    };
+  }
+}

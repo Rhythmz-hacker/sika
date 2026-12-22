@@ -335,65 +335,12 @@ export class PaymentsService {
         : remaining;
 
     const refundRef = generateReference('RF');
+    const currency = payment.currency as CurrencyCode;
+    const livemode = payment.livemode as boolean;
 
-    // Insert pending refund (DB trigger guard_refund enforces status='succeeded' & <= paid)
-    let refundRow: Record<string, unknown>;
-    try {
-      const ins = await this.pool.query(
-        `INSERT INTO sika.refunds
-           (reference, payment_id, amount_minor, currency, reason, status, provider_id)
-         VALUES ($1, $2, $3, $4, $5, 'pending', $6)
-         RETURNING *`,
-        [
-          refundRef,
-          payment.id,
-          refundAmount.toString(),
-          payment.currency,
-          input.reason ?? null,
-          payment.provider_id ?? null,
-        ],
-      );
-      refundRow = ins.rows[0]!;
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Refund rejected';
-      throw new UnprocessableEntityException(msg);
-    }
-
-    const adapter = this.getAdapter((payment.adapter_class as string | null) ?? 'sandbox_aggregator');
-    const adapterRes = await adapter.initiateRefund({
-      refundReference: refundRef,
-      originalProviderReference: (payment.provider_reference as string | null) ?? '',
-      amountMinor: refundAmount,
-      currency: payment.currency as CurrencyCode,
-      reason: input.reason ?? null,
-    });
-
-    if (adapterRes.status !== 'succeeded') {
-      await this.pool.query(
-        `UPDATE sika.refunds SET status = 'failed', provider_reference = $1 WHERE id = $2`,
-        [adapterRes.providerReference, refundRow.id],
-      );
-      return {
-        id: refundRow.id as string,
-        reference: refundRef,
-        status: 'failed',
-        amountMinor: refundAmount.toString(),
-      };
-    }
-
-    return withTransaction(this.pool, async (client) => {
-      const upd = await client.query(
-        `UPDATE refunds
-         SET status = 'succeeded', provider_reference = $1
-         WHERE id = $2
-         RETURNING *`,
-        [adapterRes.providerReference, refundRow.id],
-      );
-
-      // Post balanced refund journal: debit merchant pending (or available), credit provider clearing
-      const currency = payment.currency as CurrencyCode;
-      const livemode = payment.livemode as boolean;
-
+    // Place a fund_hold on the merchant's balance BEFORE calling the provider.
+    // Policy: refund from `pending` first (unsettled receipts), then fall back to `available`.
+    const { refundRow, debitAccountId, holdId } = await withTransaction(this.pool, async (client) => {
       const merchantPending = await this.ledger.ensureAccount(client, {
         ownerType: 'organization',
         ownerId: ctx.organizationId,
@@ -404,21 +351,99 @@ export class PaymentsService {
         allowNegative: false,
         name: `Org ${ctx.organizationId} (${livemode ? 'live' : 'test'} pending)`,
       });
+      const merchantAvailable = await this.ledger.ensureAccount(client, {
+        ownerType: 'organization',
+        ownerId: ctx.organizationId,
+        purpose: 'available',
+        currency,
+        livemode,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: `Org ${ctx.organizationId} (${livemode ? 'live' : 'test'} available)`,
+      });
 
       const pendingBal = await this.ledger.getBalance(client, merchantPending.id);
-      const debitAccount =
-        pendingBal.availableMinor >= refundAmount
-          ? merchantPending
-          : await this.ledger.ensureAccount(client, {
-              ownerType: 'organization',
-              ownerId: ctx.organizationId,
-              purpose: 'available',
-              currency,
-              livemode,
-              normalBalance: 'credit',
-              allowNegative: false,
-              name: `Org ${ctx.organizationId} (${livemode ? 'live' : 'test'} available)`,
-            });
+      const availBal = await this.ledger.getBalance(client, merchantAvailable.id);
+
+      let chosenAccountId: string;
+      if (pendingBal.availableMinor >= refundAmount) {
+        chosenAccountId = merchantPending.id;
+      } else if (availBal.availableMinor >= refundAmount) {
+        chosenAccountId = merchantAvailable.id;
+      } else {
+        throw new UnprocessableEntityException(
+          `Insufficient merchant balance for refund: requested=${refundAmount}, pending_available=${pendingBal.availableMinor}, available=${availBal.availableMinor}`,
+        );
+      }
+
+      let createdRefund: Record<string, unknown>;
+      try {
+        const ins = await client.query(
+          `INSERT INTO refunds
+             (reference, payment_id, amount_minor, currency, reason, status, provider_id)
+           VALUES ($1, $2, $3, $4, $5, 'pending', $6)
+           RETURNING *`,
+          [
+            refundRef,
+            payment.id,
+            refundAmount.toString(),
+            currency,
+            input.reason ?? null,
+            payment.provider_id ?? null,
+          ],
+        );
+        createdRefund = ins.rows[0]!;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Refund rejected';
+        throw new UnprocessableEntityException(msg);
+      }
+
+      const hold = await this.ledger.placeHold(client, {
+        accountId: chosenAccountId,
+        amountMinor: refundAmount,
+        reason: `Pending refund ${refundRef}`,
+        sourceType: 'refund',
+        sourceId: createdRefund.id as string,
+      });
+
+      return { refundRow: createdRefund, debitAccountId: chosenAccountId, holdId: hold.id };
+    });
+
+    const adapter = this.getAdapter((payment.adapter_class as string | null) ?? 'sandbox_aggregator');
+    const adapterRes = await adapter.initiateRefund({
+      refundReference: refundRef,
+      originalProviderReference: (payment.provider_reference as string | null) ?? '',
+      amountMinor: refundAmount,
+      currency,
+      reason: input.reason ?? null,
+    });
+
+    if (adapterRes.status !== 'succeeded') {
+      await withTransaction(this.pool, async (client) => {
+        await client.query(
+          `UPDATE refunds SET status = 'failed', provider_reference = $1 WHERE id = $2`,
+          [adapterRes.providerReference, refundRow.id],
+        );
+        await this.ledger.releaseHold(client, holdId);
+      });
+      return {
+        id: refundRow.id as string,
+        reference: refundRef,
+        status: 'failed',
+        amountMinor: refundAmount.toString(),
+      };
+    }
+
+    return withTransaction(this.pool, async (client) => {
+      await this.ledger.releaseHold(client, holdId);
+
+      const upd = await client.query(
+        `UPDATE refunds
+         SET status = 'succeeded', provider_reference = $1
+         WHERE id = $2
+         RETURNING *`,
+        [adapterRes.providerReference, refundRow.id],
+      );
 
       const clearing = await this.ledger.ensureAccount(client, {
         ownerType: 'provider',
@@ -440,7 +465,7 @@ export class PaymentsService {
         sourceId: refundRow.id as string,
         idempotencyKey: `refund:${refundRow.id as string}:complete`,
         lines: [
-          { accountId: debitAccount.id, direction: 'debit', amountMinor: refundAmount },
+          { accountId: debitAccountId, direction: 'debit', amountMinor: refundAmount },
           { accountId: clearing.id, direction: 'credit', amountMinor: refundAmount },
         ],
       });
@@ -574,6 +599,48 @@ export class PaymentsService {
       const payment = payRes.rows[0]!;
 
       if (parsed.status === 'succeeded') {
+        const paymentAmountMinor = toMinorUnits(payment.amount_minor as string);
+        const amountMismatch =
+          parsed.amountMinor !== undefined && parsed.amountMinor !== paymentAmountMinor;
+        const currencyMismatch =
+          parsed.currency !== undefined && parsed.currency !== (payment.currency as string);
+
+        if (amountMismatch || currencyMismatch) {
+          const mismatchMsg = `Callback mismatch for ${payment.reference as string}: expected ${paymentAmountMinor} ${payment.currency as string}, got ${parsed.amountMinor ?? '?'} ${parsed.currency ?? payment.currency}`;
+          await client.query(
+            `UPDATE provider_callbacks SET processed_at = now(), processing_error = $1 WHERE id = $2`,
+            [mismatchMsg, callbackId],
+          );
+
+          const assessRes = await client.query(
+            `INSERT INTO risk_assessments
+               (subject_type, subject_id, organization_id, score, decision, signals)
+             VALUES ('payment', $1, $2, 95, 'review', $3::jsonb)
+             RETURNING id`,
+            [
+              payment.id,
+              payment.organization_id,
+              JSON.stringify([{ rule: 'callback_mismatch', weight: 95, detail: mismatchMsg }]),
+            ],
+          );
+          await client.query(`INSERT INTO review_cases (assessment_id) VALUES ($1)`, [
+            assessRes.rows[0]!.id,
+          ]);
+          await client.query(
+            `INSERT INTO notifications (organization_id, channel, destination, template, variables)
+             VALUES ($1, 'email', 'ops@sika.gh', 'ops_callback_mismatch', $2::jsonb)`,
+            [
+              payment.organization_id,
+              JSON.stringify({
+                paymentReference: payment.reference,
+                callbackId,
+                error: mismatchMsg,
+              }),
+            ],
+          );
+          return;
+        }
+
         if (payment.status !== 'succeeded') {
           await client.query(`UPDATE payments SET status = 'succeeded' WHERE id = $1`, [payment.id]);
           await client.query(
@@ -638,6 +705,25 @@ export class PaymentsService {
           idempotencyKey: `payment:${payment.id as string}:capture`,
           lines,
         });
+
+        if (payment.status !== 'succeeded') {
+          await this.emitEvent(client, {
+            organizationId: payment.organization_id as string,
+            livemode,
+            type: 'payment.succeeded',
+            entityType: 'payment',
+            entityId: payment.id as string,
+            payload: {
+              id: payment.id,
+              reference: payment.reference,
+              amountMinor: String(payment.amount_minor),
+              feeMinor: String(payment.fee_minor),
+              netMinor: String(payment.net_minor),
+              currency,
+              rail: payment.rail,
+            },
+          });
+        }
       } else {
         if (['initiated', 'requires_action', 'pending'].includes(payment.status as string)) {
           await client.query(
@@ -681,6 +767,45 @@ export class PaymentsService {
       }
       return res.rowCount ?? 0;
     });
+  }
+
+  private async emitEvent(
+    client: pg.PoolClient,
+    params: {
+      organizationId: string;
+      livemode: boolean;
+      type: string;
+      entityType: string;
+      entityId: string;
+      payload: Record<string, unknown>;
+    },
+  ): Promise<void> {
+    const evRes = await client.query(
+      `INSERT INTO events (organization_id, livemode, type, entity_type, entity_id, payload)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+       RETURNING id`,
+      [
+        params.organizationId,
+        params.livemode,
+        params.type,
+        params.entityType,
+        params.entityId,
+        JSON.stringify(params.payload),
+      ],
+    );
+    const eventId = evRes.rows[0]!.id as string;
+
+    await client.query(
+      `INSERT INTO webhook_deliveries (event_id, endpoint_id, status, next_attempt_at)
+       SELECT $1, we.id, 'pending', now()
+       FROM webhook_endpoints we
+       WHERE we.organization_id = $2
+         AND we.livemode = $3
+         AND we.enabled = true
+         AND ('*' = ANY(we.event_types) OR $4 = ANY(we.event_types))
+       ON CONFLICT (event_id, endpoint_id) DO NOTHING`,
+      [eventId, params.organizationId, params.livemode, params.type],
+    );
   }
 
   private async evaluateRisk(

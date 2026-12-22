@@ -7,11 +7,19 @@ import { ApiKeysService } from './api-keys.service.js';
 import { GatewayController } from './gateway.controller.js';
 import { IdempotencyInterceptor } from './idempotency.interceptor.js';
 import { RequestIdMiddleware } from './request-id.middleware.js';
+import { WebhooksController } from './webhooks.controller.js';
+import { WebhooksService } from './webhooks.service.js';
 
 @Module({
   imports: [AuthModule, OrganizationsModule],
-  controllers: [ApiKeysController, GatewayController],
-  providers: [ApiKeysService, ApiKeyGuard, IdempotencyInterceptor, RequestIdMiddleware],
-  exports: [ApiKeysService, ApiKeyGuard, IdempotencyInterceptor, RequestIdMiddleware],
+  controllers: [ApiKeysController, GatewayController, WebhooksController],
+  providers: [
+    ApiKeysService,
+    WebhooksService,
+    ApiKeyGuard,
+    IdempotencyInterceptor,
+    RequestIdMiddleware,
+  ],
+  exports: [ApiKeysService, WebhooksService, ApiKeyGuard, IdempotencyInterceptor, RequestIdMiddleware],
 })
 export class DeveloperModule {}

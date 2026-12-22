@@ -1,0 +1,77 @@
+import { Queue, Worker } from 'bullmq';
+import { Redis } from 'ioredis';
+import { createPool } from '@sika/ledger';
+import pg from 'pg';
+import { WorkerService } from './worker.service.js';
+
+const QUEUE_NAME = 'sika-jobs';
+
+async function bootstrap() {
+  const databaseUrl =
+    process.env.DATABASE_URL ??
+    'postgresql://sika_app:sika_app_dev_password@localhost:5432/sika';
+  const migrationDatabaseUrl = process.env.MIGRATION_DATABASE_URL;
+  const redisUrl = process.env.REDIS_URL ?? 'redis://localhost:6379';
+  const encryptionKeyHex =
+    process.env.ENCRYPTION_KEY_HEX ??
+    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+  const appPool = createPool(databaseUrl);
+  const migrationPool = migrationDatabaseUrl ? new pg.Pool({ connectionString: migrationDatabaseUrl }) : null;
+  const connection = new Redis(redisUrl, { maxRetriesPerRequest: null });
+
+  const service = new WorkerService(appPool, migrationPool, encryptionKeyHex);
+  const queue = new Queue(QUEUE_NAME, { connection: connection as never });
+
+  await queue.upsertJobScheduler('sweep-callbacks', { every: 60_000 }, { name: 'sweep-callbacks' });
+  await queue.upsertJobScheduler('expire-payments', { every: 60_000 }, { name: 'expire-payments' });
+  await queue.upsertJobScheduler('deliver-webhooks', { every: 15_000 }, { name: 'deliver-webhooks' });
+  await queue.upsertJobScheduler('cleanup-expired', { every: 3_600_000 }, { name: 'cleanup-expired' });
+  if (migrationPool) {
+    await queue.upsertJobScheduler(
+      'monthly-partitions',
+      { pattern: '0 2 1 * *' },
+      { name: 'monthly-partitions' },
+    );
+  }
+
+  const worker = new Worker(
+    QUEUE_NAME,
+    async (job) => {
+      switch (job.name) {
+        case 'sweep-callbacks':
+          return service.sweepStuckCallbacks();
+        case 'expire-payments':
+          return service.expireTimedOutPayments();
+        case 'deliver-webhooks':
+          return service.deliverDueWebhooks();
+        case 'cleanup-expired':
+          return service.cleanupExpiredRecords();
+        case 'monthly-partitions':
+          return service.ensureMonthlyPartitions();
+        default:
+          return null;
+      }
+    },
+    { connection: connection as never },
+  );
+
+  const shutdown = async () => {
+    await worker.close();
+    await queue.close();
+    await connection.quit();
+    await appPool.end();
+    if (migrationPool) await migrationPool.end();
+    process.exit(0);
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+
+  console.log('Sika Worker started');
+}
+
+bootstrap().catch((err) => {
+  console.error('Worker failed:', err);
+  process.exit(1);
+});

@@ -358,4 +358,42 @@ describe('DeveloperModule (Phase 4 integration)', () => {
     expect(logRes.rows[0]!.status_code).toBe(200);
     expect(logRes.rows[0]!.duration_ms).toBeGreaterThanOrEqual(0);
   });
+
+  it('creates webhook endpoints (https only) and allows resending events', async () => {
+    const { token, orgId } = await createMerchantOrg('webhooks-api');
+
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/webhook-endpoints`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ url: 'http://insecure.example.com/hook', livemode: false })
+      .expect(400);
+
+    const ep = await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/webhook-endpoints`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ url: 'https://merchant.example.com/sika-hook', livemode: false })
+      .expect(201);
+    expect(ep.body.signingSecret).toMatch(/^whsec_/);
+
+    const list = await request(app.getHttpServer())
+      .get(`/v1/organizations/${orgId}/webhook-endpoints`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(list.body).toHaveLength(1);
+    expect(list.body[0]!.signingSecret).toBeUndefined();
+
+    const ev = await pool.query(
+      `INSERT INTO sika.events (organization_id, livemode, type, entity_type, entity_id, payload)
+       VALUES ($1, false, 'payment.succeeded', 'payment', gen_random_uuid(), '{}'::jsonb)
+       RETURNING id`,
+      [orgId],
+    );
+    const eventId = ev.rows[0]!.id as string;
+
+    const resend = await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/events/${eventId}/resend`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(resend.body.queued).toBe(true);
+  });
 });

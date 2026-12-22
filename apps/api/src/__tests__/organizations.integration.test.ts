@@ -4,10 +4,12 @@ import { createHash } from 'node:crypto';
 import { type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type pg from 'pg';
+import { Redis } from 'ioredis';
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { AppModule } from '../app.module.js';
 import { PG_POOL } from '../database/database.module.js';
+import { REDIS_CLIENT } from '../redis/redis.module.js';
 
 function startLocalS3Stub(): Promise<{ server: Server; endpoint: string; objects: Map<string, Buffer> }> {
   const objects = new Map<string, Buffer>();
@@ -59,6 +61,7 @@ function startLocalS3Stub(): Promise<{ server: Server; endpoint: string; objects
 describe('OrganizationsModule & OpsModule (Phase 3 integration)', () => {
   let app: INestApplication;
   let pool: pg.Pool;
+  let redis: Redis;
   let s3Stub: { server: Server; endpoint: string; objects: Map<string, Buffer> };
   const prevMinioEndpoint = process.env.MINIO_ENDPOINT;
 
@@ -73,6 +76,11 @@ describe('OrganizationsModule & OpsModule (Phase 3 integration)', () => {
     app = moduleRef.createNestApplication();
     await app.init();
     pool = moduleRef.get(PG_POOL);
+    redis = moduleRef.get(REDIS_CLIENT);
+  });
+
+  beforeEach(async () => {
+    await redis.flushdb();
   });
 
   afterAll(async () => {

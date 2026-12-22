@@ -75,6 +75,13 @@ export class SandboxAggregatorAdapter implements PaymentProviderAdapter {
 
   async initiateRefund(input: InitiateRefundInput): Promise<InitiateRefundResult> {
     const providerReference = `SBX-RF-${randomBytes(5).toString('hex').toUpperCase()}`;
+    if (input.reason === '__fail_refund__') {
+      return {
+        providerReference,
+        status: 'failed',
+        providerMessage: 'Sandbox refund rejected by upstream provider',
+      };
+    }
     return {
       providerReference,
       status: 'succeeded',
@@ -103,6 +110,7 @@ export class SandboxAggregatorAdapter implements PaymentProviderAdapter {
       status,
       amountMinor:
         body.amountMinor !== undefined ? BigInt(String(body.amountMinor)) : undefined,
+      currency: typeof body.currency === 'string' ? body.currency : undefined,
       failureCode: typeof body.failureCode === 'string' ? body.failureCode : undefined,
       failureMessage: typeof body.failureMessage === 'string' ? body.failureMessage : undefined,
     };

@@ -405,11 +405,144 @@ describe('PaymentsModule & SandboxAggregator (Phase 5 integration)', () => {
 
     // Merchant pending balance: 9805 - 3000 = 6805
     const bal = await pool.query(
-      `SELECT balance_minor FROM sika.account_available_balances
+      `SELECT balance_minor, available_minor FROM sika.account_available_balances
        WHERE owner_type = 'organization' AND owner_id = $1 AND purpose = 'pending' AND livemode = false`,
       [orgId],
     );
     expect(bal.rows[0]!.balance_minor).toBe('6805');
+    expect(bal.rows[0]!.available_minor).toBe('6805');
+    await assertLedgerBalanced();
+  });
+
+  it('rejects callback amount/currency mismatch, opens review case, alerts ops, and does not post money', async () => {
+    const { orgId, skTest } = await setupMerchantWithTestKey('cb-mismatch');
+
+    const payRes = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'pay-mm-1')
+      .send({ amountMinor: 10000, currency: 'GHS', rail: 'mtn_momo', payerPhone: '0244123456' })
+      .expect(201);
+
+    const cbBody = {
+      providerReference: payRes.body.providerReference,
+      status: 'succeeded',
+      amountMinor: 5000, // Mismatch: expected 10000
+      currency: 'GHS',
+    };
+    const sig = SandboxAggregatorAdapter.signCallbackBody(cbBody, callbackSecret);
+
+    const cbRes = await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', sig)
+      .send(cbBody)
+      .expect(200);
+
+    await paymentsService.flushPendingCallbacks();
+
+    // Payment remains pending, balance remains 0
+    const after = await request(app.getHttpServer())
+      .get(`/v1/payments/${payRes.body.reference as string}`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .expect(200);
+    expect(after.body.status).toBe('pending');
+
+    const bal = await pool.query(
+      `SELECT balance_minor FROM sika.account_available_balances
+       WHERE owner_type = 'organization' AND owner_id = $1 AND purpose = 'pending' AND livemode = false`,
+      [orgId],
+    );
+    expect(bal.rows[0]!.balance_minor).toBe('0');
+
+    const cbRow = await pool.query(
+      `SELECT processing_error FROM sika.provider_callbacks WHERE id = $1`,
+      [cbRes.body.callbackId],
+    );
+    expect(cbRow.rows[0]!.processing_error).toContain('Callback mismatch');
+
+    const reviewRow = await pool.query(
+      `SELECT rc.status FROM sika.review_cases rc
+       JOIN sika.risk_assessments ra ON ra.id = rc.assessment_id
+       WHERE ra.subject_id = $1`,
+      [payRes.body.id],
+    );
+    expect(reviewRow.rowCount).toBe(1);
+    expect(reviewRow.rows[0]!.status).toBe('open');
+
+    const notifRow = await pool.query(
+      `SELECT template FROM sika.notifications
+       WHERE organization_id = $1 AND template = 'ops_callback_mismatch'`,
+      [orgId],
+    );
+    expect(notifRow.rowCount).toBe(1);
+    await assertLedgerBalanced();
+  });
+
+  it('stores and flags callback for unknown provider_reference without crashing', async () => {
+    const unknownRef = `SBX-UNKNOWN-${Date.now()}`;
+    const cbBody = { providerReference: unknownRef, status: 'succeeded', amountMinor: 1000 };
+    const sig = SandboxAggregatorAdapter.signCallbackBody(cbBody, callbackSecret);
+
+    const res = await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', sig)
+      .send(cbBody)
+      .expect(200);
+
+    await paymentsService.flushPendingCallbacks();
+
+    const cbRow = await pool.query(
+      `SELECT processing_error, processed_at FROM sika.provider_callbacks WHERE id = $1`,
+      [res.body.callbackId],
+    );
+    expect(cbRow.rows[0]!.processed_at).not.toBeNull();
+    expect(cbRow.rows[0]!.processing_error).toBe('payment_attempt not found');
+  });
+
+  it('releases fund_hold when provider refund fails, and rejects refund on insufficient merchant balance', async () => {
+    const { orgId, skTest } = await setupMerchantWithTestKey('rf-fail-insuff');
+
+    const payRes = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'pay-rf-fail-1')
+      .send({ amountMinor: 10000, rail: 'mtn_momo', payerPhone: '0244123456' })
+      .expect(201);
+
+    const cbBody = { providerReference: payRes.body.providerReference, status: 'succeeded' };
+    const sig = SandboxAggregatorAdapter.signCallbackBody(cbBody, callbackSecret);
+    await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', sig)
+      .send(cbBody)
+      .expect(200);
+    await paymentsService.flushPendingCallbacks();
+
+    // Provider refund failure -> refund failed, hold released, availableMinor restored to 9805
+    const failRf = await request(app.getHttpServer())
+      .post(`/v1/payments/${payRes.body.reference as string}/refunds`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'rf-fail-1')
+      .send({ amountMinor: 5000, reason: '__fail_refund__' })
+      .expect(201);
+    expect(failRf.body.status).toBe('failed');
+
+    const balAfterFail = await pool.query(
+      `SELECT available_minor, held_minor FROM sika.account_available_balances
+       WHERE owner_type = 'organization' AND owner_id = $1 AND purpose = 'pending' AND livemode = false`,
+      [orgId],
+    );
+    expect(balAfterFail.rows[0]!.held_minor).toBe('0');
+    expect(balAfterFail.rows[0]!.available_minor).toBe('9805');
+
+    // Trying to refund 10000 when merchant only netted 9805 (after 195 fee) -> 422 Insufficient balance
+    await request(app.getHttpServer())
+      .post(`/v1/payments/${payRes.body.reference as string}/refunds`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'rf-insuff-1')
+      .send({ amountMinor: 10000 })
+      .expect(422);
+
     await assertLedgerBalanced();
   });
 });

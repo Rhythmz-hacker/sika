@@ -42,6 +42,7 @@ export interface ParsedCallback {
   providerReference: string;
   status: 'succeeded' | 'failed';
   amountMinor?: bigint;
+  currency?: string;
   failureCode?: string;
   failureMessage?: string;
 }
