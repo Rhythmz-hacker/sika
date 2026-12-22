@@ -7,6 +7,7 @@ import { bffFetch } from '@/lib/browser-api';
 export interface OrgItem {
   id: string;
   publicId: string;
+  type?: string;
   displayName: string;
   status: string;
   memberRole: string;

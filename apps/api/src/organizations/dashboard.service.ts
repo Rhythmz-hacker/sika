@@ -156,12 +156,24 @@ export class DashboardService {
       at_money: 'AT Money',
       cards: 'Cards',
     };
-    const networkMix = networkMixRes.rows.map((r) => ({
+    const exactPcts = networkMixRes.rows.map((r) =>
+      totalMixCount > 0 ? (Number(r.count) / totalMixCount) * 100 : 0,
+    );
+    const flooredPcts = exactPcts.map((p) => Math.floor(p));
+    let remainder = totalMixCount > 0 ? 100 - flooredPcts.reduce((s, p) => s + p, 0) : 0;
+    const order = exactPcts
+      .map((p, idx) => ({ idx, frac: p - flooredPcts[idx]! }))
+      .sort((a, b) => b.frac - a.frac);
+    for (let i = 0; i < order.length && remainder > 0; i++) {
+      flooredPcts[order[i]!.idx] += 1;
+      remainder -= 1;
+    }
+    const networkMix = networkMixRes.rows.map((r, idx) => ({
       rail: r.bucket as string,
       label: RAIL_LABELS[r.bucket as string] ?? (r.bucket as string),
       count: Number(r.count),
       volumeMinor: String(r.volume_minor),
-      percent: totalMixCount > 0 ? Math.round((Number(r.count) / totalMixCount) * 100) : 0,
+      percent: flooredPcts[idx] ?? 0,
     }));
 
     // Chart 3: Success rate over time
@@ -527,5 +539,26 @@ export class DashboardService {
     if (res.rowCount === 0) {
       throw new NotFoundException('Organization member not found');
     }
+    // Immediately revoke API keys created by the removed member for this organization
+    await this.pool.query(
+      `UPDATE sika.api_keys
+       SET revoked_at = now()
+       WHERE organization_id = $1 AND created_by = $2 AND revoked_at IS NULL`,
+      [orgId, memberUserId],
+    );
+    // Revoke any developer-merchant link owned by this developer user
+    await this.pool.query(
+      `UPDATE sika.developer_merchant_links dml
+       SET status = 'revoked', updated_at = now()
+       WHERE dml.merchant_org_id = $1
+         AND dml.status <> 'revoked'
+         AND EXISTS (
+           SELECT 1 FROM sika.organization_members om
+           WHERE om.organization_id = dml.developer_org_id
+             AND om.user_id = $2
+             AND om.removed_at IS NULL
+         )`,
+      [orgId, memberUserId],
+    );
   }
 }

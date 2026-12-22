@@ -13,13 +13,24 @@ function getJwtSecret(): Uint8Array {
   return new TextEncoder().encode(raw);
 }
 
-async function verifyJwt(token: string | undefined): Promise<boolean> {
-  if (!token) return false;
+async function verifyJwt(
+  token: string | undefined,
+): Promise<{ valid: boolean; platformRole?: string }> {
+  if (!token) return { valid: false };
   try {
-    await jwtVerify(token, getJwtSecret());
-    return true;
+    const { payload } = await jwtVerify(token, getJwtSecret());
+    const roleClaim =
+      typeof payload.role === 'string'
+        ? payload.role
+        : typeof payload.platformRole === 'string'
+          ? payload.platformRole
+          : 'none';
+    return {
+      valid: true,
+      platformRole: roleClaim,
+    };
   } catch {
-    return false;
+    return { valid: false };
   }
 }
 
@@ -33,7 +44,8 @@ export async function middleware(req: NextRequest) {
   );
   const isAuthPage = AUTH_PAGES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
 
-  let isValidAccess = await verifyJwt(accessToken);
+  const jwtStatus = await verifyJwt(accessToken);
+  const isValidAccess = jwtStatus.valid;
 
   if (isProtected && !isValidAccess) {
     // If access token is missing/expired but refresh token exists, attempt server-side refresh
@@ -80,6 +92,17 @@ export async function middleware(req: NextRequest) {
     redir.cookies.delete(ACCESS_COOKIE);
     redir.cookies.delete(REFRESH_COOKIE);
     return redir;
+  }
+
+  if ((pathname === '/control' || pathname.startsWith('/control/')) && isValidAccess) {
+    if (!jwtStatus.platformRole || jwtStatus.platformRole === 'none') {
+      const url = req.nextUrl.clone();
+      url.pathname = '/dashboard';
+      url.search = '';
+      const redir = NextResponse.redirect(url);
+      redir.headers.set('Cache-Control', 'no-store, private');
+      return redir;
+    }
   }
 
   if (isAuthPage && !searchParams.get('reason') && isValidAccess) {

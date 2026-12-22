@@ -21,6 +21,7 @@ export class DashboardController {
   constructor(@Inject(DashboardService) private readonly dashboard: DashboardService) {}
 
   @Get('dashboard')
+  @RequireOrgRoles('owner', 'admin', 'finance', 'support', 'viewer')
   getSummary(
     @Param('orgId') orgId: string,
     @Query('livemode') livemode?: string,
@@ -45,6 +46,7 @@ export class DashboardController {
   }
 
   @Get('payouts')
+  @RequireOrgRoles('owner', 'admin', 'finance', 'support', 'viewer')
   listPayouts(@Param('orgId') orgId: string) {
     return this.dashboard.listPayouts(orgId);
   }

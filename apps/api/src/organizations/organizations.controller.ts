@@ -70,15 +70,26 @@ export class OrganizationsController {
     @CurrentUser() user: AuthenticatedUser,
     @Body()
     body: {
-      businessType: 'sole_trader' | 'partnership' | 'limited_company' | 'ngo_or_church' | 'public_body';
+      businessType:
+        | 'starter'
+        | 'sole_trader'
+        | 'partnership'
+        | 'limited_company'
+        | 'ngo'
+        | 'ngo_or_church'
+        | 'foreign_company'
+        | 'public_body';
+      businessTier?: 'starter' | 'registered';
       registrationNumber?: string;
       tin?: string;
       registeredAddress?: string;
+      gpsAddress?: string;
       city?: string;
       region?: string;
       websiteUrl?: string;
       expectedMonthlyVolumeMinor?: number | string;
       developerUseCase?: string;
+      partnerSubmerchantKycPolicy?: string;
       acceptTermsVersion?: string;
     },
     @Req() req: Request,
@@ -121,21 +132,27 @@ export class OrganizationsController {
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body()
     body: {
-      docType:
-        | 'ghana_card_front'
-        | 'ghana_card_back'
-        | 'selfie'
-        | 'business_registration'
-        | 'tin_certificate'
-        | 'proof_of_address'
-        | 'board_resolution'
-        | 'other';
+      docType: string;
+      expiresAt?: string;
     },
   ) {
     if (!file) {
       throw new BadRequestException('file is required');
     }
-    return this.orgsService.uploadKycDocument(orgId, user.userId, body.docType, file.buffer);
+    return this.orgsService.uploadKycDocument(
+      orgId,
+      user.userId,
+      body.docType,
+      file.buffer,
+      body.expiresAt,
+    );
+  }
+
+  @Get('organizations/:orgId/go-live-checklist')
+  @UseGuards(OrgMemberGuard)
+  @RequireOrgRoles('owner', 'admin', 'finance', 'support', 'viewer')
+  getGoLiveChecklist(@Param('orgId') orgId: string) {
+    return this.orgsService.getGoLiveChecklist(orgId);
   }
 
   @Get('organizations/:orgId/kyc-documents/:docId/url')
@@ -155,6 +172,7 @@ export class OrganizationsController {
 
   @Get('organizations/:orgId/balances')
   @UseGuards(OrgMemberGuard)
+  @RequireOrgRoles('owner', 'admin', 'finance', 'support', 'viewer')
   getBalances(@Param('orgId') orgId: string, @Query('livemode') livemode?: string) {
     return this.orgsService.getBalances(orgId, livemode === 'true');
   }

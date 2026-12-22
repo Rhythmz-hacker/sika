@@ -18,6 +18,7 @@ import {
 import { loadConfig } from '../config.js';
 import { PG_POOL } from '../database/database.module.js';
 import { detectAllowedKycFileType, StorageService } from '../storage/storage.service.js';
+import { ALL_ALLOWED_DOC_TYPES, getChecklistForBusiness } from './go-live.js';
 
 @Injectable()
 export class OrganizationsService {
@@ -105,7 +106,7 @@ export class OrganizationsService {
        FROM sika.organizations o
        JOIN sika.organization_members om ON om.organization_id = o.id
        LEFT JOIN sika.business_profiles bp ON bp.organization_id = o.id
-       WHERE om.user_id = $1
+       WHERE om.user_id = $1 AND om.removed_at IS NULL
        ORDER BY o.created_at DESC`,
       [userId],
     );
@@ -189,22 +190,40 @@ export class OrganizationsService {
     orgId: string,
     userId: string,
     input: {
-      businessType: 'sole_trader' | 'partnership' | 'limited_company' | 'ngo_or_church' | 'public_body';
+      businessType:
+        | 'starter'
+        | 'sole_trader'
+        | 'partnership'
+        | 'limited_company'
+        | 'ngo'
+        | 'ngo_or_church'
+        | 'foreign_company'
+        | 'public_body';
+      businessTier?: 'starter' | 'registered';
       registrationNumber?: string;
       tin?: string;
       registeredAddress?: string;
+      gpsAddress?: string;
       city?: string;
       region?: string;
       websiteUrl?: string;
       expectedMonthlyVolumeMinor?: number | string;
       developerUseCase?: string;
+      partnerSubmerchantKycPolicy?: string;
       acceptTermsVersion?: string;
     },
     meta: { ip?: string; userAgent?: string },
   ) {
-    if (input.businessType !== 'sole_trader' && !input.registrationNumber?.trim()) {
+    if (
+      input.businessType !== 'sole_trader' &&
+      input.businessType !== 'starter' &&
+      !input.registrationNumber?.trim()
+    ) {
       throw new BadRequestException('registrationNumber is required for non-sole-trader businesses');
     }
+
+    const tier =
+      input.businessTier ?? (input.businessType === 'starter' ? 'starter' : 'registered');
 
     const expectedVol =
       input.expectedMonthlyVolumeMinor !== undefined
@@ -214,32 +233,39 @@ export class OrganizationsService {
     return withTransaction(this.pool, async (client) => {
       const res = await client.query(
         `INSERT INTO business_profiles
-           (organization_id, business_type, registration_number, tin, registered_address,
-            city, region, website_url, expected_monthly_volume_minor, developer_use_case, kyc_status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending')
+           (organization_id, business_type, business_tier, registration_number, tin, registered_address,
+            gps_address, city, region, website_url, expected_monthly_volume_minor, developer_use_case,
+            partner_submerchant_kyc_policy, kyc_status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending')
          ON CONFLICT (organization_id) DO UPDATE SET
            business_type = EXCLUDED.business_type,
+           business_tier = EXCLUDED.business_tier,
            registration_number = EXCLUDED.registration_number,
            tin = EXCLUDED.tin,
            registered_address = EXCLUDED.registered_address,
+           gps_address = EXCLUDED.gps_address,
            city = EXCLUDED.city,
            region = EXCLUDED.region,
            website_url = EXCLUDED.website_url,
            expected_monthly_volume_minor = EXCLUDED.expected_monthly_volume_minor,
            developer_use_case = EXCLUDED.developer_use_case,
+           partner_submerchant_kyc_policy = COALESCE(EXCLUDED.partner_submerchant_kyc_policy, business_profiles.partner_submerchant_kyc_policy),
            kyc_status = CASE WHEN business_profiles.kyc_status = 'not_started' THEN 'pending' ELSE business_profiles.kyc_status END
          RETURNING *`,
         [
           orgId,
           input.businessType,
+          tier,
           input.registrationNumber?.trim() ?? null,
           input.tin?.trim() ?? null,
           input.registeredAddress?.trim() ?? null,
+          input.gpsAddress?.trim() ?? null,
           input.city?.trim() ?? null,
           input.region?.trim() ?? null,
           input.websiteUrl?.trim() ?? null,
           expectedVol,
           input.developerUseCase ?? null,
+          input.partnerSubmerchantKycPolicy ?? null,
         ],
       );
 
@@ -371,28 +397,11 @@ export class OrganizationsService {
   async uploadKycDocument(
     orgId: string,
     userId: string,
-    docType:
-      | 'ghana_card_front'
-      | 'ghana_card_back'
-      | 'selfie'
-      | 'business_registration'
-      | 'tin_certificate'
-      | 'proof_of_address'
-      | 'board_resolution'
-      | 'other',
+    docType: string,
     fileBuffer: Buffer,
+    expiresAt?: string,
   ) {
-    const allowedDocTypes = [
-      'ghana_card_front',
-      'ghana_card_back',
-      'selfie',
-      'business_registration',
-      'tin_certificate',
-      'proof_of_address',
-      'board_resolution',
-      'other',
-    ];
-    if (!allowedDocTypes.includes(docType)) {
+    if (!(ALL_ALLOWED_DOC_TYPES as readonly string[]).includes(docType)) {
       throw new BadRequestException('Invalid docType');
     }
 
@@ -400,13 +409,106 @@ export class OrganizationsService {
     const key = `kyc/${orgId}/${randomUUID()}.${detected.ext}`;
     const uploaded = await this.storage.uploadPrivateKycDocument(key, fileBuffer);
 
+    const parsedExpiry = expiresAt ? new Date(expiresAt) : null;
+    if (parsedExpiry && Number.isNaN(parsedExpiry.getTime())) {
+      throw new BadRequestException('Invalid expiresAt date');
+    }
+
     const res = await this.pool.query(
-      `INSERT INTO sika.kyc_documents (organization_id, user_id, doc_type, storage_key, sha256)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, doc_type, storage_key, sha256, status, uploaded_at`,
-      [orgId, userId, docType, uploaded.storageKey, uploaded.sha256],
+      `INSERT INTO sika.kyc_documents (organization_id, user_id, doc_type, storage_key, sha256, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, doc_type, storage_key, sha256, status, expires_at, uploaded_at`,
+      [orgId, userId, docType, uploaded.storageKey, uploaded.sha256, parsedExpiry],
     );
     return res.rows[0];
+  }
+
+  async getGoLiveChecklist(orgId: string) {
+    const orgRes = await this.pool.query(`SELECT * FROM sika.organizations WHERE id = $1`, [orgId]);
+    if (orgRes.rowCount === 0) {
+      throw new NotFoundException('Organization not found');
+    }
+    const org = orgRes.rows[0]!;
+    if (org.type === 'developer') {
+      throw new BadRequestException('Developer accounts go live through a business merchant account');
+    }
+
+    const bpRes = await this.pool.query(
+      `SELECT * FROM sika.business_profiles WHERE organization_id = $1`,
+      [orgId],
+    );
+    const bp = bpRes.rows[0] as Record<string, unknown> | undefined;
+
+    const docsRes = await this.pool.query(
+      `SELECT DISTINCT ON (doc_type)
+              id, doc_type, status, rejection_reason, requested_more_note, expires_at, uploaded_at
+       FROM sika.kyc_documents
+       WHERE organization_id = $1
+       ORDER BY doc_type, uploaded_at DESC`,
+      [orgId],
+    );
+    const docByType = new Map(docsRes.rows.map((d) => [d.doc_type as string, d]));
+
+    const saRes = await this.pool.query(
+      `SELECT id, kind, bank_code, rail, account_last4, resolved_name
+       FROM sika.settlement_accounts
+       WHERE organization_id = $1 AND disabled_at IS NULL
+       LIMIT 1`,
+      [orgId],
+    );
+
+    const defs = getChecklistForBusiness(
+      org.type as string,
+      (bp?.business_tier as string | undefined) ?? 'starter',
+      (bp?.business_type as string | undefined) ?? 'starter',
+    );
+
+    const items = defs.map((def) => {
+      const doc = docByType.get(def.docType);
+      return {
+        docType: def.docType,
+        label: def.label,
+        required: def.required,
+        documentId: (doc?.id as string | undefined) ?? null,
+        status: (doc?.status as string | undefined) ?? 'missing',
+        rejectionReason: (doc?.rejection_reason as string | undefined) ?? null,
+        requestedMoreNote: (doc?.requested_more_note as string | undefined) ?? null,
+        expiresAt: doc?.expires_at ?? null,
+        uploadedAt: doc?.uploaded_at ?? null,
+      };
+    });
+
+    const requiredItems = items.filter((i) => i.required);
+    const completedRequired = requiredItems.filter(
+      (i) => i.status !== 'missing' && i.status !== 'rejected',
+    ).length;
+
+    const profileComplete = Boolean(bp);
+    const payoutComplete = (saRes.rowCount ?? 0) > 0;
+    const totalSteps = requiredItems.length + 2;
+    const completedSteps =
+      completedRequired + (profileComplete ? 1 : 0) + (payoutComplete ? 1 : 0);
+
+    return {
+      organizationId: orgId,
+      orgStatus: org.status as string,
+      kycStatus: (bp?.kyc_status as string | undefined) ?? 'not_started',
+      businessTier: (bp?.business_tier as string | undefined) ?? 'starter',
+      businessType: (bp?.business_type as string | undefined) ?? 'starter',
+      profileComplete,
+      payoutComplete,
+      progress: {
+        completed: completedSteps,
+        total: totalSteps,
+        percent: totalSteps > 0 ? Math.round((completedSteps / totalSteps) * 100) : 0,
+      },
+      flags: {
+        nameMatchFlagged: Boolean(bp?.name_match_flagged),
+        duplicateFlagged: Boolean(bp?.duplicate_flagged),
+        flagNotes: (bp?.flag_notes as string | null) ?? null,
+      },
+      items,
+    };
   }
 
   async getKycDocumentSignedUrl(orgId: string, docId: string) {
@@ -427,29 +529,98 @@ export class OrganizationsService {
 
   async submitForKycReview(orgId: string, userId: string) {
     return withTransaction(this.pool, async (client) => {
+      const orgRes = await client.query(`SELECT * FROM organizations WHERE id = $1`, [orgId]);
+      if (orgRes.rowCount === 0) throw new NotFoundException('Organization not found');
+      const org = orgRes.rows[0]!;
+      if (org.type === 'developer') {
+        throw new BadRequestException('Developer accounts cannot submit KYC directly');
+      }
+
       const bp = await client.query(
-        `SELECT kyc_status FROM business_profiles WHERE organization_id = $1`,
+        `SELECT * FROM business_profiles WHERE organization_id = $1`,
         [orgId],
       );
       if (bp.rowCount === 0) {
         throw new BadRequestException('Complete business profile before submitting for KYC review');
       }
+      const profile = bp.rows[0]!;
+
+      const notes: string[] = [];
+      let nameMatchFlagged = false;
+      let duplicateFlagged = false;
+
+      const saRes = await client.query(
+        `SELECT resolved_name, account_last4, bank_code, rail
+         FROM settlement_accounts
+         WHERE organization_id = $1 AND disabled_at IS NULL
+         LIMIT 1`,
+        [orgId],
+      );
+      if ((saRes.rowCount ?? 0) > 0) {
+        const sa = saRes.rows[0]!;
+        const targetName = ((org.legal_name ?? org.display_name) as string).toLowerCase();
+        const acctName = ((sa.resolved_name as string | null) ?? '').toLowerCase();
+        if (
+          acctName &&
+          !acctName.includes(targetName.split(' ')[0] ?? '') &&
+          !targetName.includes(acctName.split(' ')[0] ?? '')
+        ) {
+          nameMatchFlagged = true;
+          notes.push(
+            `Payout account name (${sa.resolved_name}) differs from business name (${org.legal_name ?? org.display_name})`,
+          );
+        }
+        const dupSa = await client.query(
+          `SELECT organization_id FROM settlement_accounts
+           WHERE organization_id <> $1 AND account_last4 = $2 AND COALESCE(bank_code, rail::text) = $3 AND disabled_at IS NULL
+           LIMIT 1`,
+          [orgId, sa.account_last4, sa.bank_code ?? sa.rail],
+        );
+        if ((dupSa.rowCount ?? 0) > 0) {
+          duplicateFlagged = true;
+          notes.push('Payout account matches another organization');
+        }
+      }
+
+      if (profile.registration_number) {
+        const dupReg = await client.query(
+          `SELECT organization_id FROM business_profiles
+           WHERE organization_id <> $1 AND registration_number = $2
+           LIMIT 1`,
+          [orgId, profile.registration_number],
+        );
+        if ((dupReg.rowCount ?? 0) > 0) {
+          duplicateFlagged = true;
+          notes.push('Registration number matches another organization');
+        }
+      }
 
       await client.query(
-        `UPDATE business_profiles SET kyc_status = 'in_review' WHERE organization_id = $1`,
+        `UPDATE business_profiles
+         SET kyc_status = 'in_review',
+             name_match_flagged = $2,
+             duplicate_flagged = $3,
+             flag_notes = $4
+         WHERE organization_id = $1`,
+        [orgId, nameMatchFlagged, duplicateFlagged, notes.length > 0 ? notes.join('; ') : null],
+      );
+      await client.query(
+        `UPDATE organizations SET status = 'in_review' WHERE id = $1 AND status IN ('test_only', 'invited')`,
         [orgId],
       );
       await client.query(
-        `UPDATE organizations SET status = 'in_review' WHERE id = $1 AND status = 'test_only'`,
+        `UPDATE developer_merchant_links
+         SET status = 'pending_kyc', updated_at = now()
+         WHERE merchant_org_id = $1 AND status = 'invited'`,
         [orgId],
       );
       await client.query(
         `INSERT INTO audit_logs (actor_type, actor_id, organization_id, action, entity_type, entity_id, after)
-         VALUES ('user', $1, $2, 'kyc.submitted', 'organization', $2, '{"status":"in_review"}'::jsonb)`,
-        [userId, orgId],
+         VALUES ('user', $1, $2, 'kyc.submitted', 'organization', $2, $3::jsonb)`,
+        [userId, orgId, JSON.stringify({ status: 'in_review', nameMatchFlagged, duplicateFlagged })],
       );
 
-      return { status: 'in_review' };
+      return { status: 'in_review', nameMatchFlagged, duplicateFlagged };
     });
   }
 

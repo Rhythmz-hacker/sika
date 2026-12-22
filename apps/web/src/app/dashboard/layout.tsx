@@ -9,6 +9,7 @@ import { bffFetch } from '@/lib/browser-api';
 
 const NAV_ITEMS = [
   { href: '/dashboard', label: 'Overview' },
+  { href: '/dashboard/activate', label: 'Activate Account' },
   { href: '/dashboard/payments', label: 'Payments' },
   { href: '/dashboard/payouts', label: 'Payouts' },
   { href: '/dashboard/payment-links', label: 'Payment Links' },
@@ -67,6 +68,15 @@ function DashboardShell({ children }: { children: ReactNode }) {
         </div>
 
         <div className="flex items-center gap-3">
+          {org?.type === 'developer' || org?.memberRole === 'developer' ? (
+            <Link
+              href="/console"
+              className="min-h-[44px] px-3 rounded-xl text-xs font-bold border flex items-center"
+              style={{ borderColor: '#CBBCA2', color: '#23305C' }}
+            >
+              Developer Console
+            </Link>
+          ) : null}
           {org?.status === 'live' && (
             <button
               type="button"

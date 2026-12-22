@@ -106,10 +106,12 @@ export function MerchantCharts({
   charts,
   days,
   onDaysChange,
+  livemode = true,
 }: {
   charts: DashboardChartsData;
   days: 7 | 30 | 90;
   onDaysChange: (d: 7 | 30 | 90) => void;
+  livemode?: boolean;
 }) {
   const moneyInOutData = charts.moneyInOut.map((d) => ({
     day: d.day.slice(5),
@@ -369,7 +371,9 @@ export function MerchantCharts({
           subtitle="Paid settlements sent to your bank or MoMo account"
           testId="chart-payouts"
           chart={
-            payoutsData.length === 0 ? (
+            !livemode ? (
+              <p className="text-sm opacity-75 py-10 text-center">Payouts start once you&apos;re live</p>
+            ) : payoutsData.length === 0 ? (
               <p className="text-sm opacity-70 py-10 text-center">No paid payouts in this period yet.</p>
             ) : (
               <div className="h-60 w-full">

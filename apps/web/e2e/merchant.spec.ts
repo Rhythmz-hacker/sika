@@ -402,6 +402,7 @@ test.describe('Sika Merchant Web E2E', () => {
     await expect(page.getByTestId('chart-network-mix')).toBeVisible();
     await expect(page.getByTestId('chart-success-rate')).toBeVisible();
     await expect(page.getByTestId('chart-payouts')).toBeVisible();
+    await expect(page.getByText("Payouts start once you're live")).toBeVisible();
     await expect(page.getByTestId('chart-busiest-hours')).toBeVisible();
     await expect(page.getByText(/100 of every 100 payments went through/)).toBeVisible();
 

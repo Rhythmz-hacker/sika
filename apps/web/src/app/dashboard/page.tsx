@@ -89,7 +89,7 @@ export default function DashboardOverviewPage() {
 
       {/* Merchant Analytics Charts */}
       {data.charts && (
-        <MerchantCharts charts={data.charts} days={days} onDaysChange={setDays} />
+        <MerchantCharts charts={data.charts} days={days} onDaysChange={setDays} livemode={livemode} />
       )}
 
       {/* Recent Payments */}

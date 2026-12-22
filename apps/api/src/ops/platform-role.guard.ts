@@ -38,6 +38,9 @@ export class PlatformRoleGuard implements CanActivate {
     }
 
     const role = res.rows[0]!.platform_role as string;
+    if (req.user) {
+      req.user.platformRole = role as AuthenticatedUser['platformRole'];
+    }
     const required = this.reflector.getAllAndOverride<string[]>(PLATFORM_ROLES_KEY, [
       context.getHandler(),
       context.getClass(),

@@ -1,5 +1,7 @@
 import { type MiddlewareConsumer, Module, type NestModule } from '@nestjs/common';
 import { AuthModule } from './auth/auth.module.js';
+import { ConsoleModule } from './console/console.module.js';
+import { ControlModule } from './control/control.module.js';
 import { DatabaseModule } from './database/database.module.js';
 import { DeveloperModule } from './developer/developer.module.js';
 import { RequestIdMiddleware } from './developer/request-id.middleware.js';
@@ -19,6 +21,8 @@ import { WalletModule } from './wallet/wallet.module.js';
     LedgerModule,
     StorageModule,
     AuthModule,
+    ConsoleModule,
+    ControlModule,
     OrganizationsModule,
     OpsModule,
     DeveloperModule,

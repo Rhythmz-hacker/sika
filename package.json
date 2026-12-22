@@ -10,7 +10,8 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test --",
-    "db:migrate": "node scripts/migrate.mjs"
+    "db:migrate": "node scripts/migrate.mjs",
+    "control:create-owner": "pnpm --filter @sika/api exec node ../../scripts/create-owner.mjs"
   },
   "dependencies": {
     "pg": "^8.13.1"
