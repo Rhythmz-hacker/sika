@@ -1,0 +1,765 @@
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  NotFoundException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
+import type pg from 'pg';
+import { Redis } from 'ioredis';
+import { LedgerService, withTransaction } from '@sika/ledger';
+import { SandboxAggregatorAdapter, type PaymentProviderAdapter } from '@sika/providers';
+import {
+  assertPositiveMinor,
+  calculateFeeMinor,
+  generateReference,
+  hashForLookup,
+  normalizeGhanaPhone,
+  toMinorUnits,
+  type CurrencyCode,
+  type RailCode,
+} from '@sika/shared';
+import { loadConfig } from '../config.js';
+import { PG_POOL } from '../database/database.module.js';
+import type { ApiContext } from '../developer/developer.types.js';
+import { REDIS_CLIENT } from '../redis/redis.module.js';
+
+const MOMO_RAILS = new Set<RailCode>(['mtn_momo', 'telecel_cash', 'at_money']);
+const SUPPORTED_RAILS = new Set<RailCode>([
+  'mtn_momo',
+  'telecel_cash',
+  'at_money',
+  'card_visa',
+  'card_mastercard',
+]);
+
+@Injectable()
+export class PaymentsService {
+  private readonly config = loadConfig();
+  private readonly adapters: Map<string, PaymentProviderAdapter>;
+  private readonly pendingCallbacks = new Map<string, Promise<void>>();
+
+  constructor(
+    @Inject(PG_POOL) private readonly pool: pg.Pool,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    @Inject(LedgerService) private readonly ledger: LedgerService,
+  ) {
+    const sandbox = new SandboxAggregatorAdapter();
+    this.adapters = new Map<string, PaymentProviderAdapter>([
+      ['SandboxAggregatorAdapter', sandbox],
+      ['sandbox_aggregator', sandbox],
+    ]);
+  }
+
+  private getAdapter(adapterClassOrCode: string): PaymentProviderAdapter {
+    const adapter = this.adapters.get(adapterClassOrCode);
+    if (!adapter) {
+      throw new Error(`No provider adapter registered for "${adapterClassOrCode}"`);
+    }
+    return adapter;
+  }
+
+  async resolveName(rail: RailCode, phone: string) {
+    if (!SUPPORTED_RAILS.has(rail)) {
+      throw new BadRequestException(`Unsupported rail: ${rail}`);
+    }
+    const normalized = MOMO_RAILS.has(rail) ? normalizeGhanaPhone(phone) : phone;
+    const adapter = this.getAdapter('sandbox_aggregator');
+    const result = await adapter.resolveAccountName(rail, normalized);
+    return {
+      rail,
+      phoneE164: MOMO_RAILS.has(rail) ? normalized : null,
+      resolvedName: result.resolvedName,
+      verified: result.verified,
+    };
+  }
+
+  async createPayment(
+    ctx: ApiContext,
+    input: {
+      amountMinor: number | string;
+      currency?: CurrencyCode;
+      rail: RailCode;
+      payerPhone?: string;
+      cardToken?: string;
+      merchantReference?: string;
+      description?: string;
+      metadata?: Record<string, unknown>;
+      cardNumber?: unknown;
+      cvv?: unknown;
+      cvc?: unknown;
+      pan?: unknown;
+    },
+    meta: { ip?: string },
+  ) {
+    // PCI scope enforcement: never accept raw card numbers or CVV
+    if (input.cardNumber !== undefined || input.cvv !== undefined || input.cvc !== undefined || input.pan !== undefined) {
+      throw new BadRequestException('Raw card numbers and CVV are forbidden; use acquirer cardToken');
+    }
+
+    const amountMinor = assertPositiveMinor(input.amountMinor, 'amountMinor');
+    const currency: CurrencyCode = input.currency ?? 'GHS';
+    if (!['GHS', 'USD'].includes(currency)) {
+      throw new BadRequestException(`Unsupported currency: ${currency}`);
+    }
+    if (!SUPPORTED_RAILS.has(input.rail)) {
+      throw new BadRequestException(`Unsupported rail: ${input.rail}`);
+    }
+
+    let payerPhoneE164: string | null = null;
+    if (MOMO_RAILS.has(input.rail)) {
+      if (!input.payerPhone) {
+        throw new BadRequestException('payerPhone is required for Mobile Money rails');
+      }
+      payerPhoneE164 = normalizeGhanaPhone(input.payerPhone);
+    } else if (!input.cardToken) {
+      throw new BadRequestException('cardToken is required for card rails');
+    }
+
+    // 1. Pick provider from routing_rules
+    const routeRes = await this.pool.query(
+      `SELECT rr.id AS routing_rule_id, p.id AS provider_id, p.code AS provider_code, p.adapter_class
+       FROM sika.routing_rules rr
+       JOIN sika.providers p ON p.id = rr.provider_id
+       JOIN sika.provider_rails pr ON pr.provider_id = rr.provider_id AND pr.rail = rr.rail
+       WHERE rr.rail = $1 AND rr.livemode = $2 AND rr.active = true AND p.active = true AND pr.active = true AND pr.supports_collect = true
+       ORDER BY rr.priority ASC
+       LIMIT 1`,
+      [input.rail, ctx.livemode],
+    );
+    if (routeRes.rowCount === 0) {
+      throw new UnprocessableEntityException(`No active route for rail ${input.rail}`);
+    }
+    const route = routeRes.rows[0]!;
+    const adapter = this.getAdapter(route.adapter_class as string);
+
+    // 2. Account holder name lookup before payment
+    const identifier = payerPhoneE164 ?? input.cardToken!;
+    const nameRes = await adapter.resolveAccountName(input.rail, identifier);
+
+    // 3. Fee calculation from pricing_rules (round half up to nearest pesewa, min & cap)
+    const feeRes = await this.pool.query(
+      `SELECT pr.percent_bps, pr.fixed_minor, pr.min_minor, pr.cap_minor
+       FROM sika.organization_pricing op
+       JOIN sika.pricing_rules pr ON pr.plan_id = op.plan_id
+       WHERE op.organization_id = $1
+         AND pr.currency = $2
+         AND (pr.rail = $3 OR pr.rail IS NULL)
+       ORDER BY pr.rail NULLS LAST
+       LIMIT 1`,
+      [ctx.organizationId, currency, input.rail],
+    );
+
+    const feeRule =
+      feeRes.rowCount && feeRes.rowCount > 0
+        ? {
+            percentBps: Number(feeRes.rows[0]!.percent_bps),
+            fixedMinor: toMinorUnits(feeRes.rows[0]!.fixed_minor as string),
+            minMinor: toMinorUnits(feeRes.rows[0]!.min_minor as string),
+            capMinor:
+              feeRes.rows[0]!.cap_minor !== null
+                ? toMinorUnits(feeRes.rows[0]!.cap_minor as string)
+                : null,
+          }
+        : { percentBps: 195, fixedMinor: 0n, minMinor: 10n, capMinor: 20000n };
+
+    const feeMinor = calculateFeeMinor(amountMinor, feeRule);
+    const reference = generateReference('SK');
+
+    // 4. Basic risk scoring (velocity + blocklist + amount)
+    const { score, decision, signals } = await this.evaluateRisk(ctx, {
+      amountMinor,
+      payerPhoneE164,
+      ip: meta.ip,
+    });
+
+    if (decision === 'block') {
+      throw new UnprocessableEntityException('Payment blocked by risk rules');
+    }
+
+    // 5. Create payment + attempt in DB, then call provider adapter
+    const created = await withTransaction(this.pool, async (client) => {
+      const payRes = await client.query(
+        `INSERT INTO payments
+           (reference, organization_id, livemode, merchant_reference, amount_minor, currency,
+            fee_minor, rail, channel, status, payer_phone_e164, payer_name_resolved,
+            api_key_id, description, metadata, risk_score, risk_decision, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'api', 'initiated', $9, $10, $11, $12, $13::jsonb, $14, $15, now() + interval '3 minutes')
+         RETURNING *`,
+        [
+          reference,
+          ctx.organizationId,
+          ctx.livemode,
+          input.merchantReference ?? null,
+          amountMinor.toString(),
+          currency,
+          feeMinor.toString(),
+          input.rail,
+          payerPhoneE164,
+          nameRes.resolvedName,
+          ctx.apiKeyId,
+          input.description ?? null,
+          JSON.stringify(input.metadata ?? {}),
+          score,
+          decision,
+        ],
+      );
+      const payment = payRes.rows[0]!;
+
+      const assessRes = await client.query(
+        `INSERT INTO risk_assessments
+           (subject_type, subject_id, organization_id, score, decision, signals, ip)
+         VALUES ('payment', $1, $2, $3, $4, $5::jsonb, $6::inet)
+         RETURNING id`,
+        [
+          payment.id,
+          ctx.organizationId,
+          score,
+          decision,
+          JSON.stringify(signals),
+          meta.ip ?? null,
+        ],
+      );
+
+      if (decision === 'review') {
+        await client.query(
+          `INSERT INTO review_cases (assessment_id) VALUES ($1)`,
+          [assessRes.rows[0]!.id],
+        );
+      }
+
+      const attemptRes = await client.query(
+        `INSERT INTO payment_attempts
+           (payment_id, attempt_number, provider_id, routing_rule_id, status)
+         VALUES ($1, 1, $2, $3, 'sent')
+         RETURNING id`,
+        [payment.id, route.provider_id, route.routing_rule_id],
+      );
+
+      return { payment, attemptId: attemptRes.rows[0]!.id as string };
+    });
+
+    // Call provider adapter outside DB transaction
+    const providerResult = await adapter.initiateCollection({
+      paymentReference: reference,
+      amountMinor,
+      currency,
+      rail: input.rail,
+      payerPhoneE164,
+      cardToken: input.cardToken ?? null,
+      description: input.description ?? null,
+    });
+
+    const finalPayment = await withTransaction(this.pool, async (client) => {
+      await client.query(
+        `UPDATE payment_attempts
+         SET provider_reference = $1,
+             status = $2::attempt_status,
+             provider_status_code = $3,
+             provider_message = $4,
+             latency_ms = $5,
+             cost_minor = $6,
+             completed_at = CASE WHEN $2::text IN ('succeeded','failed') THEN now() ELSE NULL END
+         WHERE id = $7`,
+        [
+          providerResult.providerReference,
+          providerResult.status,
+          providerResult.providerStatusCode,
+          providerResult.providerMessage,
+          providerResult.latencyMs,
+          providerResult.costMinor.toString(),
+          created.attemptId,
+        ],
+      );
+
+      const nextStatus = providerResult.status === 'failed' ? 'failed' : 'pending';
+      const updated = await client.query(
+        `UPDATE payments
+         SET status = $1,
+             failure_code = $2,
+             failure_message = $3
+         WHERE id = $4
+         RETURNING *`,
+        [
+          nextStatus,
+          providerResult.status === 'failed' ? providerResult.providerStatusCode.toLowerCase() : null,
+          providerResult.status === 'failed' ? providerResult.providerMessage : null,
+          created.payment.id,
+        ],
+      );
+
+      return updated.rows[0]!;
+    });
+
+    return {
+      ...this.mapPayment(finalPayment),
+      providerReference: providerResult.providerReference,
+    };
+  }
+
+  async getPayment(ctx: ApiContext, reference: string) {
+    const res = await this.pool.query(
+      `SELECT * FROM sika.payments
+       WHERE reference = $1 AND organization_id = $2 AND livemode = $3`,
+      [reference, ctx.organizationId, ctx.livemode],
+    );
+    if (res.rowCount === 0) {
+      throw new NotFoundException('Payment not found');
+    }
+    return this.mapPayment(res.rows[0]!);
+  }
+
+  async refundPayment(
+    ctx: ApiContext,
+    reference: string,
+    input: { amountMinor?: number | string; reason?: string },
+  ) {
+    const payRes = await this.pool.query(
+      `SELECT p.*, pa.provider_id, pa.provider_reference, pr.adapter_class
+       FROM sika.payments p
+       LEFT JOIN sika.payment_attempts pa ON pa.payment_id = p.id AND pa.status = 'succeeded'
+       LEFT JOIN sika.providers pr ON pr.id = pa.provider_id
+       WHERE p.reference = $1 AND p.organization_id = $2 AND p.livemode = $3
+       LIMIT 1`,
+      [reference, ctx.organizationId, ctx.livemode],
+    );
+    if (payRes.rowCount === 0) {
+      throw new NotFoundException('Payment not found');
+    }
+    const payment = payRes.rows[0]!;
+    const remaining =
+      toMinorUnits(payment.amount_minor as string) - toMinorUnits(payment.refunded_minor as string);
+    const refundAmount =
+      input.amountMinor !== undefined
+        ? assertPositiveMinor(input.amountMinor, 'amountMinor')
+        : remaining;
+
+    const refundRef = generateReference('RF');
+
+    // Insert pending refund (DB trigger guard_refund enforces status='succeeded' & <= paid)
+    let refundRow: Record<string, unknown>;
+    try {
+      const ins = await this.pool.query(
+        `INSERT INTO sika.refunds
+           (reference, payment_id, amount_minor, currency, reason, status, provider_id)
+         VALUES ($1, $2, $3, $4, $5, 'pending', $6)
+         RETURNING *`,
+        [
+          refundRef,
+          payment.id,
+          refundAmount.toString(),
+          payment.currency,
+          input.reason ?? null,
+          payment.provider_id ?? null,
+        ],
+      );
+      refundRow = ins.rows[0]!;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Refund rejected';
+      throw new UnprocessableEntityException(msg);
+    }
+
+    const adapter = this.getAdapter((payment.adapter_class as string | null) ?? 'sandbox_aggregator');
+    const adapterRes = await adapter.initiateRefund({
+      refundReference: refundRef,
+      originalProviderReference: (payment.provider_reference as string | null) ?? '',
+      amountMinor: refundAmount,
+      currency: payment.currency as CurrencyCode,
+      reason: input.reason ?? null,
+    });
+
+    if (adapterRes.status !== 'succeeded') {
+      await this.pool.query(
+        `UPDATE sika.refunds SET status = 'failed', provider_reference = $1 WHERE id = $2`,
+        [adapterRes.providerReference, refundRow.id],
+      );
+      return {
+        id: refundRow.id as string,
+        reference: refundRef,
+        status: 'failed',
+        amountMinor: refundAmount.toString(),
+      };
+    }
+
+    return withTransaction(this.pool, async (client) => {
+      const upd = await client.query(
+        `UPDATE refunds
+         SET status = 'succeeded', provider_reference = $1
+         WHERE id = $2
+         RETURNING *`,
+        [adapterRes.providerReference, refundRow.id],
+      );
+
+      // Post balanced refund journal: debit merchant pending (or available), credit provider clearing
+      const currency = payment.currency as CurrencyCode;
+      const livemode = payment.livemode as boolean;
+
+      const merchantPending = await this.ledger.ensureAccount(client, {
+        ownerType: 'organization',
+        ownerId: ctx.organizationId,
+        purpose: 'pending',
+        currency,
+        livemode,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: `Org ${ctx.organizationId} (${livemode ? 'live' : 'test'} pending)`,
+      });
+
+      const pendingBal = await this.ledger.getBalance(client, merchantPending.id);
+      const debitAccount =
+        pendingBal.availableMinor >= refundAmount
+          ? merchantPending
+          : await this.ledger.ensureAccount(client, {
+              ownerType: 'organization',
+              ownerId: ctx.organizationId,
+              purpose: 'available',
+              currency,
+              livemode,
+              normalBalance: 'credit',
+              allowNegative: false,
+              name: `Org ${ctx.organizationId} (${livemode ? 'live' : 'test'} available)`,
+            });
+
+      const clearing = await this.ledger.ensureAccount(client, {
+        ownerType: 'provider',
+        ownerId: payment.provider_id as string,
+        purpose: 'provider_clearing',
+        currency,
+        livemode,
+        normalBalance: 'debit',
+        allowNegative: true,
+        name: `Clearing ${payment.provider_id as string}`,
+      });
+
+      await this.ledger.postJournal(client, {
+        type: 'refund',
+        description: `Refund ${refundRef} for ${payment.reference as string}`,
+        currency,
+        livemode,
+        sourceType: 'refund',
+        sourceId: refundRow.id as string,
+        idempotencyKey: `refund:${refundRow.id as string}:complete`,
+        lines: [
+          { accountId: debitAccount.id, direction: 'debit', amountMinor: refundAmount },
+          { accountId: clearing.id, direction: 'credit', amountMinor: refundAmount },
+        ],
+      });
+
+      return {
+        id: upd.rows[0]!.id as string,
+        reference: refundRef,
+        status: upd.rows[0]!.status as string,
+        amountMinor: refundAmount.toString(),
+        currency,
+      };
+    });
+  }
+
+  /**
+   * Stores raw callback FIRST, verifies signature, returns fast, and processes asynchronously.
+   */
+  async ingestCallback(
+    providerCode: string,
+    headers: Record<string, string | string[] | undefined>,
+    rawBodyString: string,
+    body: Record<string, unknown>,
+  ): Promise<{ received: true; callbackId: string }> {
+    const provRes = await this.pool.query(
+      `SELECT id, adapter_class FROM sika.providers WHERE code = $1`,
+      [providerCode],
+    );
+    if (provRes.rowCount === 0) {
+      throw new NotFoundException(`Unknown provider: ${providerCode}`);
+    }
+    const provider = provRes.rows[0]!;
+    const adapter = this.getAdapter(provider.adapter_class as string);
+
+    const signatureValid = adapter.verifyCallbackSignature(
+      headers,
+      rawBodyString,
+      this.config.sandboxCallbackSecret,
+    );
+
+    const parsedRef =
+      typeof body.providerReference === 'string' ? body.providerReference : null;
+
+    // Store raw callback BEFORE processing or rejecting
+    const ins = await this.pool.query(
+      `INSERT INTO sika.provider_callbacks
+         (provider_id, provider_reference, signature_valid, headers, body)
+       VALUES ($1, $2, $3, $4::jsonb, $5::jsonb)
+       RETURNING id`,
+      [
+        provider.id,
+        parsedRef,
+        signatureValid,
+        JSON.stringify({
+          'content-type': headers['content-type'] ?? null,
+          'x-sika-sandbox-signature': headers['x-sika-sandbox-signature'] ?? null,
+        }),
+        JSON.stringify(body),
+      ],
+    );
+
+    const callbackId = String(ins.rows[0]!.id);
+    if (!signatureValid) {
+      throw new BadRequestException('Invalid callback signature');
+    }
+
+    // Queue background processing (non-blocking)
+    const job = new Promise<void>((resolve) => {
+      setImmediate(() => {
+        this.processCallback(callbackId)
+          .catch((err) => {
+            this.pool
+              .query(`UPDATE sika.provider_callbacks SET processing_error = $1 WHERE id = $2`, [
+                err instanceof Error ? err.message : String(err),
+                callbackId,
+              ])
+              .catch(() => undefined);
+          })
+          .finally(resolve);
+      });
+    });
+    this.pendingCallbacks.set(callbackId, job);
+    job.finally(() => this.pendingCallbacks.delete(callbackId));
+
+    return { received: true, callbackId };
+  }
+
+  /**
+   * Exposed for tests to await background callback job completion deterministically.
+   */
+  async flushPendingCallbacks(): Promise<void> {
+    while (this.pendingCallbacks.size > 0) {
+      await Promise.all([...this.pendingCallbacks.values()]);
+    }
+  }
+
+  async processCallback(callbackId: string): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      const cbRes = await client.query(
+        `SELECT cb.*, p.adapter_class, p.name AS provider_name
+         FROM provider_callbacks cb
+         JOIN providers p ON p.id = cb.provider_id
+         WHERE cb.id = $1
+         FOR UPDATE OF cb`,
+        [callbackId],
+      );
+      if (cbRes.rowCount === 0) return;
+      const cb = cbRes.rows[0]!;
+      if (cb.processed_at !== null || cb.signature_valid !== true) return;
+
+      const adapter = this.getAdapter(cb.adapter_class as string);
+      const parsed = adapter.parseCallback(cb.body as Record<string, unknown>);
+
+      const attemptRes = await client.query(
+        `SELECT id, payment_id FROM payment_attempts
+         WHERE provider_id = $1 AND provider_reference = $2`,
+        [cb.provider_id, parsed.providerReference],
+      );
+      if (attemptRes.rowCount === 0) {
+        await client.query(
+          `UPDATE provider_callbacks SET processed_at = now(), processing_error = 'payment_attempt not found' WHERE id = $1`,
+          [callbackId],
+        );
+        return;
+      }
+
+      const attempt = attemptRes.rows[0]!;
+      const payRes = await client.query(
+        `SELECT * FROM payments WHERE id = $1 FOR UPDATE`,
+        [attempt.payment_id],
+      );
+      const payment = payRes.rows[0]!;
+
+      if (parsed.status === 'succeeded') {
+        if (payment.status !== 'succeeded') {
+          await client.query(`UPDATE payments SET status = 'succeeded' WHERE id = $1`, [payment.id]);
+          await client.query(
+            `UPDATE payment_attempts SET status = 'succeeded', completed_at = COALESCE(completed_at, now()) WHERE id = $1`,
+            [attempt.id],
+          );
+        }
+
+        // Post ONE balanced journal (idempotent by payment:<id>:capture)
+        const amountMinor = toMinorUnits(payment.amount_minor as string);
+        const feeMinor = toMinorUnits(payment.fee_minor as string);
+        const netMinor = amountMinor - feeMinor;
+        const currency = payment.currency as CurrencyCode;
+        const livemode = payment.livemode as boolean;
+
+        const clearing = await this.ledger.ensureAccount(client, {
+          ownerType: 'provider',
+          ownerId: cb.provider_id as string,
+          purpose: 'provider_clearing',
+          currency,
+          livemode,
+          normalBalance: 'debit',
+          allowNegative: true,
+          name: `${livemode ? 'Live' : 'Sandbox'} Clearing: ${cb.provider_name as string}`,
+        });
+        const merchantPending = await this.ledger.ensureAccount(client, {
+          ownerType: 'organization',
+          ownerId: payment.organization_id as string,
+          purpose: 'pending',
+          currency,
+          livemode,
+          normalBalance: 'credit',
+          allowNegative: false,
+          name: `Org ${payment.organization_id as string} (${livemode ? 'live' : 'test'} pending)`,
+        });
+        const platformFees = await this.ledger.ensureAccount(client, {
+          ownerType: 'platform',
+          ownerId: null,
+          purpose: 'fees_revenue',
+          currency,
+          livemode,
+          normalBalance: 'credit',
+          allowNegative: false,
+          name: `${livemode ? 'Live' : 'Sandbox'} Platform Fees Revenue (${currency})`,
+        });
+
+        const lines: Array<{ accountId: string; direction: 'debit' | 'credit'; amountMinor: bigint }> = [
+          { accountId: clearing.id, direction: 'debit', amountMinor },
+          { accountId: merchantPending.id, direction: 'credit', amountMinor: netMinor },
+        ];
+        if (feeMinor > 0n) {
+          lines.push({ accountId: platformFees.id, direction: 'credit', amountMinor: feeMinor });
+        }
+
+        await this.ledger.postJournal(client, {
+          type: 'payment_capture',
+          description: `Capture ${payment.reference as string}`,
+          currency,
+          livemode,
+          sourceType: 'payment',
+          sourceId: payment.id as string,
+          idempotencyKey: `payment:${payment.id as string}:capture`,
+          lines,
+        });
+      } else {
+        if (['initiated', 'requires_action', 'pending'].includes(payment.status as string)) {
+          await client.query(
+            `UPDATE payments SET status = 'failed', failure_code = $1, failure_message = $2 WHERE id = $3`,
+            [parsed.failureCode ?? 'provider_failed', parsed.failureMessage ?? 'Payment failed', payment.id],
+          );
+          await client.query(
+            `UPDATE payment_attempts SET status = 'failed', completed_at = COALESCE(completed_at, now()) WHERE id = $1`,
+            [attempt.id],
+          );
+        }
+      }
+
+      await client.query(`UPDATE provider_callbacks SET processed_at = now() WHERE id = $1`, [
+        callbackId,
+      ]);
+    });
+  }
+
+  /**
+   * Expires payments whose USSD/action prompt timed out.
+   */
+  async expireTimedOutPayments(): Promise<number> {
+    return withTransaction(this.pool, async (client) => {
+      const res = await client.query(
+        `UPDATE payments
+         SET status = 'expired', failure_code = 'pin_timeout', failure_message = 'Customer prompt expired'
+         WHERE status IN ('initiated', 'requires_action', 'pending')
+           AND expires_at IS NOT NULL
+           AND expires_at <= now()
+         RETURNING id`,
+      );
+      if (res.rowCount && res.rowCount > 0) {
+        const ids = res.rows.map((r) => r.id as string);
+        await client.query(
+          `UPDATE payment_attempts
+           SET status = 'timeout', completed_at = COALESCE(completed_at, now())
+           WHERE payment_id = ANY($1::uuid[]) AND status IN ('sent', 'pending')`,
+          [ids],
+        );
+      }
+      return res.rowCount ?? 0;
+    });
+  }
+
+  private async evaluateRisk(
+    ctx: ApiContext,
+    input: { amountMinor: bigint; payerPhoneE164: string | null; ip?: string },
+  ) {
+    let score = 0;
+    const signals: Array<{ rule: string; weight: number; detail: string }> = [];
+
+    if (input.payerPhoneE164) {
+      const phoneHash = hashForLookup(input.payerPhoneE164, this.config.hashPepper);
+      const bl = await this.pool.query(
+        `SELECT 1 FROM sika.blocklist_entries
+         WHERE kind = 'phone' AND value_hash = $1 AND (expires_at IS NULL OR expires_at > now())`,
+        [phoneHash],
+      );
+      if (bl.rowCount && bl.rowCount > 0) {
+        score += 90;
+        signals.push({ rule: 'blocklist_match', weight: 90, detail: 'Phone on blocklist' });
+      }
+
+      const vKey = `risk:vel:phone:${phoneHash}`;
+      const cnt = await this.redis.incr(vKey);
+      if (cnt === 1) await this.redis.expire(vKey, 300);
+      if (cnt > 5) {
+        score += 35;
+        signals.push({ rule: 'velocity_phone_5m', weight: 35, detail: `${cnt} attempts in 5m` });
+      }
+    }
+
+    if (input.ip) {
+      const ipKey = `risk:vel:ip:${input.ip}`;
+      const cnt = await this.redis.incr(ipKey);
+      if (cnt === 1) await this.redis.expire(ipKey, 300);
+      if (cnt > 15) {
+        score += 25;
+        signals.push({ rule: 'velocity_ip_5m', weight: 25, detail: `${cnt} attempts in 5m` });
+      }
+    }
+
+    if (input.amountMinor > 5000000n) {
+      score += 15;
+      signals.push({ rule: 'high_amount', weight: 15, detail: 'Amount > 50,000 GHS' });
+    }
+
+    const cappedScore = Math.min(100, score);
+    const threshRes = await this.pool.query(
+      `SELECT review_at, block_at FROM sika.risk_thresholds WHERE applies_to = 'payment'`,
+    );
+    const reviewAt = threshRes.rowCount ? Number(threshRes.rows[0]!.review_at) : 55;
+    const blockAt = threshRes.rowCount ? Number(threshRes.rows[0]!.block_at) : 85;
+
+    const decision =
+      cappedScore >= blockAt ? 'block' : cappedScore >= reviewAt ? 'review' : 'approve';
+
+    return { score: cappedScore, decision, signals, organizationId: ctx.organizationId };
+  }
+
+  private mapPayment(row: Record<string, unknown>) {
+    return {
+      id: row.id as string,
+      reference: row.reference as string,
+      organizationId: row.organization_id as string,
+      livemode: row.livemode as boolean,
+      merchantReference: (row.merchant_reference as string | null) ?? null,
+      amountMinor: String(row.amount_minor),
+      feeMinor: String(row.fee_minor),
+      netMinor: String(row.net_minor),
+      refundedMinor: String(row.refunded_minor),
+      currency: row.currency as string,
+      rail: row.rail as string,
+      status: row.status as string,
+      failureCode: (row.failure_code as string | null) ?? null,
+      failureMessage: (row.failure_message as string | null) ?? null,
+      payerPhoneE164: (row.payer_phone_e164 as string | null) ?? null,
+      payerNameResolved: (row.payer_name_resolved as string | null) ?? null,
+      expiresAt: row.expires_at,
+      succeededAt: row.succeeded_at,
+      createdAt: row.created_at,
+    };
+  }
+}

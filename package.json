@@ -9,7 +9,7 @@
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test",
+    "test": "pnpm -r test --",
     "db:migrate": "node scripts/migrate.mjs"
   },
   "dependencies": {

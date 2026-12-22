@@ -15,18 +15,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 make g+
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY packages/ledger/package.json ./packages/ledger/
+COPY packages/providers/package.json ./packages/providers/
 COPY apps/api/package.json ./apps/api/
 
 RUN pnpm install --frozen-lockfile
 
 COPY packages/shared ./packages/shared
 COPY packages/ledger ./packages/ledger
+COPY packages/providers ./packages/providers
 COPY apps/api ./apps/api
 COPY migrations ./migrations
 COPY scripts ./scripts
 
 RUN pnpm --filter @sika/shared build \
  && pnpm --filter @sika/ledger build \
+ && pnpm --filter @sika/providers build \
  && pnpm --filter @sika/api build \
  && pnpm --filter @sika/api --prod deploy /app/deploy
 

@@ -1,0 +1,415 @@
+import 'reflect-metadata';
+import { type INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import type pg from 'pg';
+import { Redis } from 'ioredis';
+import request from 'supertest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { SandboxAggregatorAdapter } from '@sika/providers';
+import { AppModule } from '../app.module.js';
+import { loadConfig } from '../config.js';
+import { PG_POOL } from '../database/database.module.js';
+import { PaymentsService } from '../payments/payments.service.js';
+import { REDIS_CLIENT } from '../redis/redis.module.js';
+
+describe('PaymentsModule & SandboxAggregator (Phase 5 integration)', () => {
+  let app: INestApplication;
+  let pool: pg.Pool;
+  let redis: Redis;
+  let paymentsService: PaymentsService;
+  const callbackSecret = loadConfig().sandboxCallbackSecret;
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+
+    app = moduleRef.createNestApplication({ rawBody: true });
+    await app.init();
+
+    pool = moduleRef.get(PG_POOL);
+    redis = moduleRef.get(REDIS_CLIENT);
+    paymentsService = moduleRef.get(PaymentsService);
+  });
+
+  beforeEach(async () => {
+    await redis.flushdb();
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  async function setupMerchantWithTestKey(label: string) {
+    const email = `${label}-${Date.now()}-${Math.floor(Math.random() * 1e6)}@sika.gh`;
+    const reg = await request(app.getHttpServer())
+      .post('/v1/auth/register')
+      .send({ fullName: `Pay ${label}`, email, password: 'Password123!' })
+      .expect(201);
+    const token = reg.body.tokens.accessToken as string;
+
+    const org = await request(app.getHttpServer())
+      .post('/v1/organizations')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ type: 'merchant', displayName: `PayOrg ${label}` })
+      .expect(201);
+    const orgId = org.body.id as string;
+
+    const key = await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/api-keys`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ livemode: false })
+      .expect(201);
+
+    return { token, orgId, skTest: key.body.secretKey as string };
+  }
+
+  async function assertLedgerBalanced() {
+    const res = await pool.query(
+      `SELECT
+         COALESCE(SUM(amount_minor) FILTER (WHERE direction = 'debit'), 0) AS debits,
+         COALESCE(SUM(amount_minor) FILTER (WHERE direction = 'credit'), 0) AS credits
+       FROM sika.ledger_entries`,
+    );
+    expect(res.rows[0]!.debits).toBe(res.rows[0]!.credits);
+  }
+
+  it('creates pending payment with name lookup & fee rounding, and posts one balanced journal on signed callback', async () => {
+    const { orgId, skTest } = await setupMerchantWithTestKey('success');
+
+    // Pre-payment name lookup
+    const nameRes = await request(app.getHttpServer())
+      .post('/v1/payments/resolve-name')
+      .set('Authorization', `Bearer ${skTest}`)
+      .send({ rail: 'mtn_momo', phone: '0244123456' })
+      .expect(200);
+    expect(nameRes.body.phoneE164).toBe('+233244123456');
+    expect(nameRes.body.resolvedName).toBeTruthy();
+
+    // 10000 pesewas (₵100.00) @ 195 bps = 195 pesewas fee, 9805 net
+    const payRes = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'pay-succ-1')
+      .send({
+        amountMinor: 10000,
+        currency: 'GHS',
+        rail: 'mtn_momo',
+        payerPhone: '0244123456',
+        merchantReference: 'ORD-1001',
+      })
+      .expect(201);
+
+    expect(payRes.body.status).toBe('pending');
+    expect(payRes.body.amountMinor).toBe('10000');
+    expect(payRes.body.feeMinor).toBe('195');
+    expect(payRes.body.netMinor).toBe('9805');
+    expect(payRes.body.payerPhoneE164).toBe('+233244123456');
+    expect(payRes.body.payerNameResolved).toBeTruthy();
+    expect(payRes.body.livemode).toBe(false);
+
+    const cbBody = {
+      providerReference: payRes.body.providerReference,
+      status: 'succeeded',
+      amountMinor: 10000,
+    };
+    const sig = SandboxAggregatorAdapter.signCallbackBody(cbBody, callbackSecret);
+
+    await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', sig)
+      .send(cbBody)
+      .expect(200);
+
+    await paymentsService.flushPendingCallbacks();
+
+    const after = await request(app.getHttpServer())
+      .get(`/v1/payments/${payRes.body.reference as string}`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .expect(200);
+    expect(after.body.status).toBe('succeeded');
+
+    // Merchant pending balance = 9805
+    const bal = await pool.query(
+      `SELECT balance_minor FROM sika.account_available_balances
+       WHERE owner_type = 'organization' AND owner_id = $1 AND purpose = 'pending' AND livemode = false`,
+      [orgId],
+    );
+    expect(bal.rows[0]!.balance_minor).toBe('9805');
+    await assertLedgerBalanced();
+  });
+
+  it('rounds fees half-up to nearest pesewa and applies min & cap from pricing_rules', async () => {
+    const { skTest } = await setupMerchantWithTestKey('fee-round');
+
+    // 25 pesewas @ 195 bps = 0.4875 -> rounds to 0 -> clamped to min_minor (10)
+    const small = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'fee-min-1')
+      .send({ amountMinor: 25, rail: 'mtn_momo', payerPhone: '0244123456' })
+      .expect(201);
+    expect(small.body.feeMinor).toBe('10');
+    expect(small.body.netMinor).toBe('15');
+
+    // 2565 pesewas @ 195 bps = 500175 / 10000 = 50.0175 -> 50; 2590 @ 195 bps = 505050 / 10000 = 50.505 -> 51
+    const halfUp = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'fee-halfup-1')
+      .send({ amountMinor: 2590, rail: 'mtn_momo', payerPhone: '0244123457' })
+      .expect(201);
+    expect(halfUp.body.feeMinor).toBe('51');
+    expect(halfUp.body.netMinor).toBe('2539');
+
+    // 2000000 pesewas (₵20,000) @ 195 bps = 39000 -> capped at cap_minor (20000 = ₵200)
+    const capped = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'fee-cap-1')
+      .send({ amountMinor: 2000000, rail: 'mtn_momo', payerPhone: '0244123458' })
+      .expect(201);
+    expect(capped.body.feeMinor).toBe('20000');
+    expect(capped.body.netMinor).toBe('1980000');
+  });
+
+  it('handles synchronous provider decline without posting money', async () => {
+    const { orgId, skTest } = await setupMerchantWithTestKey('decline');
+
+    const res = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'pay-dec-1')
+      .send({ amountMinor: 5000, rail: 'mtn_momo', payerPhone: '0244120000' })
+      .expect(201);
+
+    expect(res.body.status).toBe('failed');
+    expect(res.body.failureCode).toBe('declined');
+
+    const bal = await pool.query(
+      `SELECT balance_minor FROM sika.account_available_balances
+       WHERE owner_type = 'organization' AND owner_id = $1 AND purpose = 'pending' AND livemode = false`,
+      [orgId],
+    );
+    expect(bal.rows[0]!.balance_minor).toBe('0');
+    await assertLedgerBalanced();
+  });
+
+  it('expires timed-out payments and allows a late success callback to move expired -> succeeded once', async () => {
+    const { orgId, skTest } = await setupMerchantWithTestKey('late-cb');
+
+    const payRes = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'pay-exp-1')
+      .send({ amountMinor: 8000, rail: 'telecel_cash', payerPhone: '0204129999' })
+      .expect(201);
+    expect(payRes.body.status).toBe('pending');
+
+    // Force timeout expiry
+    await pool.query(`UPDATE sika.payments SET expires_at = now() - interval '1 minute' WHERE id = $1`, [
+      payRes.body.id,
+    ]);
+    const expiredCount = await paymentsService.expireTimedOutPayments();
+    expect(expiredCount).toBeGreaterThanOrEqual(1);
+
+    const expiredPay = await request(app.getHttpServer())
+      .get(`/v1/payments/${payRes.body.reference as string}`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .expect(200);
+    expect(expiredPay.body.status).toBe('expired');
+
+    // Late success callback arrives after expiry
+    const cbBody = {
+      providerReference: payRes.body.providerReference,
+      status: 'succeeded',
+      amountMinor: 8000,
+    };
+    const sig = SandboxAggregatorAdapter.signCallbackBody(cbBody, callbackSecret);
+
+    await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', sig)
+      .send(cbBody)
+      .expect(200);
+
+    await paymentsService.flushPendingCallbacks();
+
+    const finalPay = await request(app.getHttpServer())
+      .get(`/v1/payments/${payRes.body.reference as string}`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .expect(200);
+    expect(finalPay.body.status).toBe('succeeded');
+
+    // Net = 8000 - round(8000 * 195 / 10000 = 156) = 7844
+    const bal = await pool.query(
+      `SELECT balance_minor FROM sika.account_available_balances
+       WHERE owner_type = 'organization' AND owner_id = $1 AND purpose = 'pending' AND livemode = false`,
+      [orgId],
+    );
+    expect(bal.rows[0]!.balance_minor).toBe('7844');
+    await assertLedgerBalanced();
+  });
+
+  it('ignores duplicate callbacks so money is never posted twice', async () => {
+    const { orgId, skTest } = await setupMerchantWithTestKey('dup-cb');
+
+    const payRes = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'pay-dup-1')
+      .send({ amountMinor: 10000, rail: 'at_money', payerPhone: '0274123456' })
+      .expect(201);
+
+    const cbBody = {
+      providerReference: payRes.body.providerReference,
+      status: 'succeeded',
+      amountMinor: 10000,
+    };
+    const sig = SandboxAggregatorAdapter.signCallbackBody(cbBody, callbackSecret);
+
+    await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', sig)
+      .send(cbBody)
+      .expect(200);
+    await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', sig)
+      .send(cbBody)
+      .expect(200);
+
+    await paymentsService.flushPendingCallbacks();
+
+    const bal = await pool.query(
+      `SELECT balance_minor FROM sika.account_available_balances
+       WHERE owner_type = 'organization' AND owner_id = $1 AND purpose = 'pending' AND livemode = false`,
+      [orgId],
+    );
+    expect(bal.rows[0]!.balance_minor).toBe('9805');
+
+    const txns = await pool.query(
+      `SELECT COUNT(*)::int AS cnt FROM sika.ledger_transactions WHERE source_id = $1`,
+      [payRes.body.id],
+    );
+    expect(txns.rows[0]!.cnt).toBe(1);
+    await assertLedgerBalanced();
+  });
+
+  it('rejects bad callback signatures while still storing the raw callback', async () => {
+    const badRef = `SBX-BAD-SIG-${Date.now()}`;
+    const cbBody = { providerReference: badRef, status: 'succeeded' };
+
+    await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', '0'.repeat(64))
+      .send(cbBody)
+      .expect(400);
+
+    const stored = await pool.query(
+      `SELECT signature_valid FROM sika.provider_callbacks WHERE provider_reference = $1`,
+      [badRef],
+    );
+    expect(stored.rowCount).toBe(1);
+    expect(stored.rows[0]!.signature_valid).toBe(false);
+  });
+
+  it('prevents test keys from creating or reading live payments and rejects raw card numbers', async () => {
+    const { token, orgId, skTest } = await setupMerchantWithTestKey('live-iso');
+
+    // Test key always creates livemode=false payment
+    const testPay = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'pay-iso-1')
+      .send({ amountMinor: 5000, rail: 'mtn_momo', payerPhone: '0244123456' })
+      .expect(201);
+    expect(testPay.body.livemode).toBe(false);
+
+    // Raw card number / CVV is rejected
+    await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'pay-pci-1')
+      .send({ amountMinor: 5000, rail: 'card_visa', cardNumber: '4111111111111111', cvv: '123' })
+      .expect(400);
+
+    // Promote org to live, create a live payment in DB, verify sk_test_ cannot read it
+    await pool.query(`UPDATE sika.organizations SET status = 'live' WHERE id = $1`, [orgId]);
+    const liveKey = await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/api-keys`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ livemode: true })
+      .expect(201);
+
+    const livePay = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${liveKey.body.secretKey as string}`)
+      .set('Idempotency-Key', 'pay-live-1')
+      .send({ amountMinor: 5000, rail: 'card_visa', cardToken: 'tok_visa_4242' })
+      .expect(201);
+    expect(livePay.body.livemode).toBe(true);
+
+    // Test key cannot read live payment
+    await request(app.getHttpServer())
+      .get(`/v1/payments/${livePay.body.reference as string}`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .expect(404);
+  });
+
+  it('processes refunds on succeeded payments, posts balanced refund journal, and enforces DB refund limits', async () => {
+    const { orgId, skTest } = await setupMerchantWithTestKey('refunds');
+
+    const payRes = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'pay-rf-1')
+      .send({ amountMinor: 10000, rail: 'mtn_momo', payerPhone: '0244123456' })
+      .expect(201);
+
+    // Cannot refund a pending payment (DB trigger blocks it)
+    await request(app.getHttpServer())
+      .post(`/v1/payments/${payRes.body.reference as string}/refunds`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'rf-pending-1')
+      .send({ amountMinor: 1000 })
+      .expect(422);
+
+    // Succeed the payment via callback
+    const cbBody = { providerReference: payRes.body.providerReference, status: 'succeeded' };
+    const sig = SandboxAggregatorAdapter.signCallbackBody(cbBody, callbackSecret);
+    await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', sig)
+      .send(cbBody)
+      .expect(200);
+    await paymentsService.flushPendingCallbacks();
+
+    // Partial refund of 3000 pesewas succeeds
+    const rfRes = await request(app.getHttpServer())
+      .post(`/v1/payments/${payRes.body.reference as string}/refunds`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'rf-ok-1')
+      .send({ amountMinor: 3000, reason: 'Customer returned item' })
+      .expect(201);
+    expect(rfRes.body.status).toBe('succeeded');
+    expect(rfRes.body.amountMinor).toBe('3000');
+
+    // Refunding another 8000 (total 11000 > 10000) is blocked by DB trigger
+    await request(app.getHttpServer())
+      .post(`/v1/payments/${payRes.body.reference as string}/refunds`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'rf-over-1')
+      .send({ amountMinor: 8000 })
+      .expect(422);
+
+    // Merchant pending balance: 9805 - 3000 = 6805
+    const bal = await pool.query(
+      `SELECT balance_minor FROM sika.account_available_balances
+       WHERE owner_type = 'organization' AND owner_id = $1 AND purpose = 'pending' AND livemode = false`,
+      [orgId],
+    );
+    expect(bal.rows[0]!.balance_minor).toBe('6805');
+    await assertLedgerBalanced();
+  });
+});

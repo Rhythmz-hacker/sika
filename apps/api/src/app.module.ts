@@ -7,6 +7,7 @@ import { HealthController } from './health.controller.js';
 import { LedgerModule } from './ledger/ledger.module.js';
 import { OpsModule } from './ops/ops.module.js';
 import { OrganizationsModule } from './organizations/organizations.module.js';
+import { PaymentsModule } from './payments/payments.module.js';
 import { RedisModule } from './redis/redis.module.js';
 import { StorageModule } from './storage/storage.module.js';
 
@@ -20,6 +21,7 @@ import { StorageModule } from './storage/storage.module.js';
     OrganizationsModule,
     OpsModule,
     DeveloperModule,
+    PaymentsModule,
   ],
   controllers: [HealthController],
 })

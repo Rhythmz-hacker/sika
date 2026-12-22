@@ -13,6 +13,7 @@ export interface AppConfig {
   minioAccessKey: string;
   minioSecretKey: string;
   minioBucket: string;
+  sandboxCallbackSecret: string;
 }
 
 const DEV_DEFAULTS = new Set([
@@ -79,6 +80,7 @@ export function loadConfig(): AppConfig {
       minioAccessKey,
       minioSecretKey,
       minioBucket: process.env.MINIO_BUCKET ?? 'sika-kyc',
+      sandboxCallbackSecret: process.env.SANDBOX_CALLBACK_SECRET ?? '',
     };
   }
 
@@ -103,5 +105,7 @@ export function loadConfig(): AppConfig {
     minioAccessKey: process.env.MINIO_ACCESS_KEY ?? 'sika_minio',
     minioSecretKey: process.env.MINIO_SECRET_KEY ?? 'sika_minio_dev_password',
     minioBucket: process.env.MINIO_BUCKET ?? 'sika-kyc',
+    sandboxCallbackSecret:
+      process.env.SANDBOX_CALLBACK_SECRET ?? 'sika-dev-sandbox-callback-secret',
   };
 }
