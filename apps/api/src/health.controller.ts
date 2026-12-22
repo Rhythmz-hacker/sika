@@ -1,4 +1,4 @@
-import { Controller, Get, Inject } from '@nestjs/common';
+import { Controller, Get, Inject, ServiceUnavailableException } from '@nestjs/common';
 import type pg from 'pg';
 import { Redis } from 'ioredis';
 import { PG_POOL } from './database/database.module.js';
@@ -13,8 +13,31 @@ export class HealthController {
 
   @Get()
   async check() {
-    await this.pool.query('SELECT 1');
-    const pong = await this.redis.ping();
-    return { status: 'ok', db: 'up', redis: pong === 'PONG' ? 'up' : 'degraded' };
+    let dbUp = false;
+    let redisUp = false;
+
+    try {
+      await this.pool.query('SELECT 1');
+      dbUp = true;
+    } catch {
+      dbUp = false;
+    }
+
+    try {
+      const pong = await this.redis.ping();
+      redisUp = pong === 'PONG';
+    } catch {
+      redisUp = false;
+    }
+
+    if (!dbUp || !redisUp) {
+      throw new ServiceUnavailableException({
+        status: 'error',
+        db: dbUp ? 'up' : 'down',
+        redis: redisUp ? 'up' : 'down',
+      });
+    }
+
+    return { status: 'ok', db: 'up', redis: 'up' };
   }
 }
