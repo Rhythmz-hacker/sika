@@ -7,6 +7,7 @@ import { SandboxAggregatorAdapter } from '@sika/providers';
 import { AppModule } from '../app.module.js';
 import { loadConfig } from '../config.js';
 import { PG_POOL } from '../database/database.module.js';
+import { REDIS_CLIENT } from '../redis/redis.module.js';
 import { PaymentsService } from '../payments/payments.service.js';
 
 describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)', () => {
@@ -69,6 +70,22 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
     await app.init();
     pool = app.get(PG_POOL);
     paymentsService = app.get(PaymentsService);
+
+    const redis = app.get<{ keys: (p: string) => Promise<string[]>; del: (...k: string[]) => Promise<number> }>(REDIS_CLIENT);
+    const rlKeys = await redis.keys('ratelimit:auth:ip:*');
+    if (rlKeys.length > 0) await redis.del(...rlKeys);
+
+    // Ensure no stale uncleared pool discrepancy from an earlier run blocks payout tests
+    const staleSnap = await pool.query(
+      `SELECT id, difference_minor, taken_at FROM sika.pool_balance_snapshots ORDER BY taken_at DESC LIMIT 1`,
+    );
+    if (staleSnap.rowCount && staleSnap.rowCount > 0 && BigInt(staleSnap.rows[0]!.difference_minor) !== 0n) {
+      await pool.query(
+        `INSERT INTO sika.audit_logs (actor_type, action, entity_type, entity_id, after)
+         VALUES ('system', 'pool_discrepancy.cleared', 'pool_balance_snapshot', $1, '{"reason":"test setup cleanup"}'::jsonb)`,
+        [staleSnap.rows[0]!.id],
+      );
+    }
 
     const ts = Date.now();
 
