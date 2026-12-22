@@ -313,6 +313,7 @@ export class OpsService {
       let matchedCount = 0;
       let exceptionCount = 0;
       const seenAttemptIds = new Set<string>();
+      const seenStatementRefs = new Set<string>();
 
       for (const line of input.lines) {
         const extMinor = toMinorUnits(line.amountMinor);
@@ -337,6 +338,18 @@ export class OpsService {
           ],
         );
         const lineId = pslRes.rows[0]!.id as string;
+
+        if (seenStatementRefs.has(line.providerReference)) {
+          exceptionCount += 1;
+          await client.query(
+            `INSERT INTO sika.reconciliation_items
+               (run_id, statement_line_id, match, external_amount_minor)
+             VALUES ($1, $2, 'duplicate', $3)`,
+            [runId, lineId, extMinor.toString()],
+          );
+          continue;
+        }
+        seenStatementRefs.add(line.providerReference);
 
         const paRes = await client.query(
           `SELECT pa.id AS attempt_id, p.amount_minor, p.currency, p.status
@@ -525,6 +538,47 @@ export class OpsService {
     const livemode = input.livemode ?? true;
 
     return withTransaction(this.pool, async (client) => {
+      const orgRes = await client.query(
+        `SELECT id, went_live_at FROM sika.organizations WHERE id = $1`,
+        [input.organizationId],
+      );
+      if (orgRes.rowCount === 0) {
+        throw new NotFoundException('Organization not found');
+      }
+      const wentLiveAt = orgRes.rows[0]!.went_live_at as Date | null;
+      const isNewMerchant =
+        !wentLiveAt || wentLiveAt.getTime() > Date.now() - 14 * 24 * 60 * 60 * 1000;
+
+      // Only select payments not yet assigned to a settlement batch (idempotent: running twice never settles twice)
+      const unsettled = await client.query(
+        `SELECT id, amount_minor, fee_minor, net_minor
+         FROM sika.payments
+         WHERE organization_id = $1
+           AND currency = $2
+           AND livemode = $3
+           AND status = 'succeeded'
+           AND settled_in_batch_id IS NULL
+           AND succeeded_at >= $4::timestamptz
+           AND succeeded_at <= $5::timestamptz
+         FOR UPDATE`,
+        [input.organizationId, currency, livemode, input.periodStart, input.periodEnd],
+      );
+
+      if (unsettled.rowCount === 0) {
+        return { settled: false, reason: 'no_unsettled_payments' };
+      }
+
+      let grossMinor = 0n;
+      let feesMinor = 0n;
+      let netMinor = 0n;
+      const paymentIds: string[] = [];
+      for (const row of unsettled.rows) {
+        grossMinor += toMinorUnits(row.amount_minor as string);
+        feesMinor += toMinorUnits(row.fee_minor as string);
+        netMinor += toMinorUnits(row.net_minor as string);
+        paymentIds.push(row.id as string);
+      }
+
       const pendingAcct = await this.ledger.ensureAccount(client, {
         ownerType: 'organization',
         ownerId: input.organizationId,
@@ -546,62 +600,56 @@ export class OpsService {
         name: `Org ${input.organizationId} (${livemode ? 'live' : 'test'} available)`,
       });
 
-      const bal = await this.ledger.getBalance(client, pendingAcct.id);
-      if (bal.availableMinor <= 0n) {
-        throw new BadRequestException('No available pending balance to settle');
-      }
-
-      const agg = await client.query(
-        `SELECT COALESCE(SUM(amount_minor), 0)::bigint AS gross_minor,
-                COALESCE(SUM(fee_minor), 0)::bigint AS fees_minor
-         FROM sika.payments
-         WHERE organization_id = $1
-           AND currency = $2
-           AND livemode = $3
-           AND status = 'succeeded'
-           AND succeeded_at >= $4::timestamptz
-           AND succeeded_at <= $5::timestamptz`,
-        [input.organizationId, currency, livemode, input.periodStart, input.periodEnd],
-      );
+      const batchStatus = isNewMerchant ? 'held' : 'paid';
+      const holdReason = isNewMerchant ? 'New merchant 14-day reserve hold' : null;
 
       const batchRes = await client.query(
         `INSERT INTO sika.settlement_batches
-           (organization_id, currency, period_start, period_end, gross_minor, fees_minor, net_minor, status)
-         VALUES ($1, $2, $3::timestamptz, $4::timestamptz, $5, $6, $7, 'paid')
+           (organization_id, currency, period_start, period_end, gross_minor, fees_minor, net_minor, status, hold_reason)
+         VALUES ($1, $2, $3::timestamptz, $4::timestamptz, $5, $6, $7, $8::sika.settlement_status, $9)
          RETURNING *`,
         [
           input.organizationId,
           currency,
           input.periodStart,
           input.periodEnd,
-          agg.rows[0]!.gross_minor.toString(),
-          agg.rows[0]!.fees_minor.toString(),
-          bal.availableMinor.toString(),
+          grossMinor.toString(),
+          feesMinor.toString(),
+          netMinor.toString(),
+          batchStatus,
+          holdReason,
         ],
       );
       const batch = batchRes.rows[0]!;
 
-      await this.ledger.postJournal(client, {
-        type: 'settlement',
-        description: `Settlement batch ${batch.id as string}`,
-        currency,
-        livemode,
-        sourceType: 'settlement_batch',
-        sourceId: batch.id as string,
-        idempotencyKey: `settlement:${batch.id as string}:release`,
-        lines: [
-          { accountId: pendingAcct.id, direction: 'debit', amountMinor: bal.availableMinor },
-          { accountId: availableAcct.id, direction: 'credit', amountMinor: bal.availableMinor },
-        ],
-      });
+      await client.query(
+        `UPDATE sika.payments SET settled_in_batch_id = $1 WHERE id = ANY($2::uuid[])`,
+        [batch.id, paymentIds],
+      );
+
+      if (!isNewMerchant && netMinor > 0n) {
+        await this.ledger.postJournal(client, {
+          type: 'settlement',
+          description: `Settlement batch ${batch.id as string}`,
+          currency,
+          livemode,
+          sourceType: 'settlement_batch',
+          sourceId: batch.id as string,
+          idempotencyKey: `settlement:${batch.id as string}:release`,
+          lines: [
+            { accountId: pendingAcct.id, direction: 'debit', amountMinor: netMinor },
+            { accountId: availableAcct.id, direction: 'credit', amountMinor: netMinor },
+          ],
+        });
+      }
 
       await this.logAudit(client, {
         actorId,
         organizationId: input.organizationId,
-        action: 'settlement_batch.released',
+        action: isNewMerchant ? 'settlement_batch.held' : 'settlement_batch.released',
         entityType: 'settlement_batch',
         entityId: batch.id as string,
-        after: { netMinor: bal.availableMinor.toString(), currency, livemode },
+        after: { netMinor: netMinor.toString(), currency, livemode, status: batchStatus, holdReason },
         ip,
         userAgent,
       });
@@ -610,7 +658,223 @@ export class OpsService {
     });
   }
 
+  async releaseHeldSettlement(
+    batchId: string,
+    actorId: string,
+    livemode = true,
+    ip?: string | null,
+    userAgent?: string | null,
+  ) {
+    return withTransaction(this.pool, async (client) => {
+      const bRes = await client.query(
+        `SELECT * FROM sika.settlement_batches WHERE id = $1 FOR UPDATE`,
+        [batchId],
+      );
+      if (bRes.rowCount === 0) throw new NotFoundException('Settlement batch not found');
+      const batch = bRes.rows[0]!;
+      if (batch.status !== 'held') {
+        throw new ConflictException(`Settlement batch is ${batch.status as string}, not held`);
+      }
+
+      const orgId = batch.organization_id as string;
+      const currency = batch.currency as CurrencyCode;
+      const netMinor = toMinorUnits(batch.net_minor as string);
+
+      const pendingAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'organization',
+        ownerId: orgId,
+        purpose: 'pending',
+        currency,
+        livemode,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: `Org ${orgId} (${livemode ? 'live' : 'test'} pending)`,
+      });
+      const availableAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'organization',
+        ownerId: orgId,
+        purpose: 'available',
+        currency,
+        livemode,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: `Org ${orgId} (${livemode ? 'live' : 'test'} available)`,
+      });
+
+      const updated = await client.query(
+        `UPDATE sika.settlement_batches SET status = 'paid', hold_reason = NULL WHERE id = $1 RETURNING *`,
+        [batchId],
+      );
+
+      if (netMinor > 0n) {
+        await this.ledger.postJournal(client, {
+          type: 'settlement',
+          description: `Release held settlement batch ${batchId}`,
+          currency,
+          livemode,
+          sourceType: 'settlement_batch',
+          sourceId: batchId,
+          idempotencyKey: `settlement:${batchId}:release`,
+          lines: [
+            { accountId: pendingAcct.id, direction: 'debit', amountMinor: netMinor },
+            { accountId: availableAcct.id, direction: 'credit', amountMinor: netMinor },
+          ],
+        });
+      }
+
+      await this.logAudit(client, {
+        actorId,
+        organizationId: orgId,
+        action: 'settlement_batch.released',
+        entityType: 'settlement_batch',
+        entityId: batchId,
+        before: { status: 'held' },
+        after: { status: 'paid', netMinor: netMinor.toString() },
+        ip,
+        userAgent,
+      });
+
+      return updated.rows[0]!;
+    });
+  }
+
   async approvePayout(
+    payoutId: string,
+    actorId: string,
+    ip?: string | null,
+    userAgent?: string | null,
+  ) {
+    return withTransaction(this.pool, async (client) => {
+      const pRes = await client.query(
+        `SELECT * FROM sika.payouts WHERE id = $1 FOR UPDATE`,
+        [payoutId],
+      );
+      if (pRes.rowCount === 0) throw new NotFoundException('Payout not found');
+      const payout = pRes.rows[0]!;
+      if (payout.requested_by && payout.requested_by === actorId) {
+        throw new BadRequestException('Cannot approve your own payout request');
+      }
+      if (payout.status !== 'pending') {
+        throw new ConflictException(`Payout is ${payout.status as string}, cannot approve`);
+      }
+
+      const updated = await client.query(
+        `UPDATE sika.payouts SET approved_by = $1 WHERE id = $2 RETURNING *`,
+        [actorId, payoutId],
+      );
+
+      await this.logAudit(client, {
+        actorId,
+        organizationId: payout.organization_id as string,
+        action: 'payout.approved',
+        entityType: 'payout',
+        entityId: payoutId,
+        after: { approvedBy: actorId },
+        ip,
+        userAgent,
+      });
+
+      return updated.rows[0]!;
+    });
+  }
+
+  async sendPayout(
+    payoutId: string,
+    actorId: string,
+    livemode = true,
+    ip?: string | null,
+    userAgent?: string | null,
+  ) {
+    const threshold = BigInt(process.env.PAYOUT_APPROVAL_THRESHOLD_MINOR ?? '500000');
+
+    return withTransaction(this.pool, async (client) => {
+      const pRes = await client.query(
+        `SELECT * FROM sika.payouts WHERE id = $1 FOR UPDATE`,
+        [payoutId],
+      );
+      if (pRes.rowCount === 0) throw new NotFoundException('Payout not found');
+      const payout = pRes.rows[0]!;
+      if (payout.status !== 'pending') {
+        throw new ConflictException(`Payout is already ${payout.status as string}`);
+      }
+
+      const amountMinor = toMinorUnits(payout.amount_minor as string);
+      if (amountMinor > threshold && !payout.approved_by) {
+        throw new BadRequestException(
+          `Payout above threshold (${threshold}) requires second-person approval`,
+        );
+      }
+
+      const orgId = payout.organization_id as string;
+      const currency = payout.currency as CurrencyCode;
+
+      // Release the active fund_hold placed at request time before debiting available
+      const holdRes = await client.query(
+        `SELECT id FROM sika.fund_holds
+         WHERE source_type = 'payout' AND source_id = $1 AND released_at IS NULL`,
+        [payoutId],
+      );
+      for (const h of holdRes.rows) {
+        await this.ledger.releaseHold(client, h.id as string);
+      }
+
+      const availableAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'organization',
+        ownerId: orgId,
+        purpose: 'available',
+        currency,
+        livemode,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: `Org ${orgId} (${livemode ? 'live' : 'test'} available)`,
+      });
+      const orgClearingAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'organization',
+        ownerId: orgId,
+        purpose: 'payout_clearing',
+        currency,
+        livemode,
+        normalBalance: 'credit',
+        allowNegative: true,
+        name: `Org ${orgId} (${livemode ? 'live' : 'test'} payout_clearing)`,
+      });
+
+      const updated = await client.query(
+        `UPDATE sika.payouts SET status = 'processing' WHERE id = $1 RETURNING *`,
+        [payoutId],
+      );
+
+      await this.ledger.postJournal(client, {
+        type: 'payout',
+        description: `Send payout ${payout.reference as string}`,
+        currency,
+        livemode,
+        sourceType: 'payout',
+        sourceId: payoutId,
+        idempotencyKey: `payout:${payoutId}:send`,
+        lines: [
+          { accountId: availableAcct.id, direction: 'debit', amountMinor },
+          { accountId: orgClearingAcct.id, direction: 'credit', amountMinor },
+        ],
+      });
+
+      await this.logAudit(client, {
+        actorId,
+        organizationId: orgId,
+        action: 'payout.sent',
+        entityType: 'payout',
+        entityId: payoutId,
+        before: { status: 'pending' },
+        after: { status: 'processing', amountMinor: amountMinor.toString() },
+        ip,
+        userAgent,
+      });
+
+      return updated.rows[0]!;
+    });
+  }
+
+  async markPayoutPaid(
     payoutId: string,
     actorId: string,
     livemode = true,
@@ -622,45 +886,42 @@ export class OpsService {
         `SELECT * FROM sika.payouts WHERE id = $1 FOR UPDATE`,
         [payoutId],
       );
-      if (pRes.rowCount === 0) {
-        throw new NotFoundException('Payout not found');
-      }
+      if (pRes.rowCount === 0) throw new NotFoundException('Payout not found');
       const payout = pRes.rows[0]!;
-      if (payout.requested_by && payout.requested_by === actorId) {
-        throw new BadRequestException('Cannot approve your own payout request');
-      }
-      if (payout.status !== 'pending' && payout.status !== 'initiated') {
-        throw new ConflictException(`Payout is already ${payout.status as string}`);
+      if (payout.status !== 'processing') {
+        throw new ConflictException(`Payout is ${payout.status as string}, must be processing`);
       }
 
-      const amountMinor = toMinorUnits(payout.amount_minor as string);
+      const orgId = payout.organization_id as string;
       const currency = payout.currency as CurrencyCode;
+      const amountMinor = toMinorUnits(payout.amount_minor as string);
 
       const orgClearingAcct = await this.ledger.ensureAccount(client, {
         ownerType: 'organization',
-        ownerId: payout.organization_id as string,
+        ownerId: orgId,
         purpose: 'payout_clearing',
         currency,
         livemode,
         normalBalance: 'credit',
         allowNegative: true,
-        name: `Org ${payout.organization_id as string} (${livemode ? 'live' : 'test'} payout_clearing)`,
+        name: `Org ${orgId} (${livemode ? 'live' : 'test'} payout_clearing)`,
       });
-      const providerClearingAcct = await this.ledger.ensureAccount(client, {
-        ownerType: 'provider',
+
+      // Final leg settles against platform `pool` (not `provider_clearing`):
+      // `provider_clearing` tracks incoming customer collections owed by aggregators/telcos
+      // before sweep, whereas `pool` represents Sika's actual bank/trust settlement pool
+      // from which outbound merchant bank/MoMo payouts are disbursed.
+      const poolAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'platform',
         ownerId: null,
-        purpose: 'provider_clearing',
+        purpose: 'pool',
         currency,
         livemode,
         normalBalance: 'debit',
         allowNegative: true,
-        name: `Provider clearing (${currency})`,
+        name: `Platform pool (${livemode ? 'live' : 'test'} ${currency})`,
       });
 
-      await client.query(
-        `UPDATE sika.payouts SET status = 'processing', approved_by = $1 WHERE id = $2`,
-        [actorId, payoutId],
-      );
       const paidRes = await client.query(
         `UPDATE sika.payouts SET status = 'paid' WHERE id = $1 RETURNING *`,
         [payoutId],
@@ -668,7 +929,7 @@ export class OpsService {
 
       await this.ledger.postJournal(client, {
         type: 'payout',
-        description: `Payout ${payout.reference as string}`,
+        description: `Payout paid ${payout.reference as string}`,
         currency,
         livemode,
         sourceType: 'payout',
@@ -676,23 +937,228 @@ export class OpsService {
         idempotencyKey: `payout:${payoutId}:paid`,
         lines: [
           { accountId: orgClearingAcct.id, direction: 'debit', amountMinor },
-          { accountId: providerClearingAcct.id, direction: 'credit', amountMinor },
+          { accountId: poolAcct.id, direction: 'credit', amountMinor },
         ],
       });
 
       await this.logAudit(client, {
         actorId,
-        organizationId: payout.organization_id as string,
-        action: 'payout.approved_and_paid',
+        organizationId: orgId,
+        action: 'payout.paid',
         entityType: 'payout',
         entityId: payoutId,
-        before: { status: 'initiated' },
+        before: { status: 'processing' },
         after: { status: 'paid', amountMinor: amountMinor.toString() },
         ip,
         userAgent,
       });
 
       return paidRes.rows[0]!;
+    });
+  }
+
+  async failOrReturnPayout(
+    payoutId: string,
+    actorId: string,
+    targetStatus: 'failed' | 'returned',
+    reason: string | undefined,
+    livemode = true,
+    ip?: string | null,
+    userAgent?: string | null,
+  ) {
+    return withTransaction(this.pool, async (client) => {
+      const pRes = await client.query(
+        `SELECT * FROM sika.payouts WHERE id = $1 FOR UPDATE`,
+        [payoutId],
+      );
+      if (pRes.rowCount === 0) throw new NotFoundException('Payout not found');
+      const payout = pRes.rows[0]!;
+      const prevStatus = payout.status as string;
+      const orgId = payout.organization_id as string;
+      const currency = payout.currency as CurrencyCode;
+      const amountMinor = toMinorUnits(payout.amount_minor as string);
+
+      // Release any remaining fund_hold
+      const holdRes = await client.query(
+        `SELECT id FROM sika.fund_holds
+         WHERE source_type = 'payout' AND source_id = $1 AND released_at IS NULL`,
+        [payoutId],
+      );
+      for (const h of holdRes.rows) {
+        await this.ledger.releaseHold(client, h.id as string);
+      }
+
+      const updated = await client.query(
+        `UPDATE sika.payouts
+         SET status = $1::sika.payout_status,
+             failure_reason = $2
+         WHERE id = $3
+         RETURNING *`,
+        [targetStatus, reason ?? null, payoutId],
+      );
+
+      if (prevStatus === 'processing' || prevStatus === 'paid') {
+        const availableAcct = await this.ledger.ensureAccount(client, {
+          ownerType: 'organization',
+          ownerId: orgId,
+          purpose: 'available',
+          currency,
+          livemode,
+          normalBalance: 'credit',
+          allowNegative: false,
+          name: `Org ${orgId} (${livemode ? 'live' : 'test'} available)`,
+        });
+        const sourceAcct =
+          prevStatus === 'processing'
+            ? await this.ledger.ensureAccount(client, {
+                ownerType: 'organization',
+                ownerId: orgId,
+                purpose: 'payout_clearing',
+                currency,
+                livemode,
+                normalBalance: 'credit',
+                allowNegative: true,
+                name: `Org ${orgId} (${livemode ? 'live' : 'test'} payout_clearing)`,
+              })
+            : await this.ledger.ensureAccount(client, {
+                ownerType: 'platform',
+                ownerId: null,
+                purpose: 'pool',
+                currency,
+                livemode,
+                normalBalance: 'debit',
+                allowNegative: true,
+                name: `Platform pool (${livemode ? 'live' : 'test'} ${currency})`,
+              });
+
+        await this.ledger.postJournal(client, {
+          type: 'payout_return',
+          description: `Payout ${targetStatus} ${payout.reference as string}`,
+          currency,
+          livemode,
+          sourceType: 'payout',
+          sourceId: payoutId,
+          idempotencyKey: `payout:${payoutId}:${targetStatus}`,
+          lines: [
+            { accountId: sourceAcct.id, direction: 'debit', amountMinor },
+            { accountId: availableAcct.id, direction: 'credit', amountMinor },
+          ],
+        });
+      }
+
+      await this.logAudit(client, {
+        actorId,
+        organizationId: orgId,
+        action: `payout.${targetStatus}`,
+        entityType: 'payout',
+        entityId: payoutId,
+        before: { status: prevStatus },
+        after: { status: targetStatus, reason: reason ?? null },
+        ip,
+        userAgent,
+      });
+
+      return updated.rows[0]!;
+    });
+  }
+
+  async runDailyPoolCheck(
+    actorId: string,
+    input: {
+      currency?: CurrencyCode;
+      livemode?: boolean;
+      bankBalanceMinor: number | string;
+      inTransitMinor?: number | string;
+    },
+    ip?: string | null,
+    userAgent?: string | null,
+  ) {
+    const currency: CurrencyCode = input.currency ?? 'GHS';
+    const livemode = input.livemode ?? true;
+    const bankMinor = toMinorUnits(input.bankBalanceMinor);
+    const inTransitMinor =
+      input.inTransitMinor !== undefined ? toMinorUnits(input.inTransitMinor) : 0n;
+
+    return withTransaction(this.pool, async (client) => {
+      const liabRes = await client.query(
+        `SELECT COALESCE(SUM(lb.balance_minor), 0)::bigint AS total_liabilities
+         FROM sika.ledger_accounts la
+         JOIN sika.ledger_balances lb ON lb.account_id = la.id
+         WHERE la.currency = $1
+           AND la.livemode = $2
+           AND la.owner_type IN ('organization', 'wallet')
+           AND la.purpose IN ('available', 'pending', 'reserve', 'payout_clearing')`,
+        [currency, livemode],
+      );
+      const liabilitiesMinor = toMinorUnits(liabRes.rows[0]!.total_liabilities as string);
+
+      const snapRes = await client.query(
+        `INSERT INTO sika.pool_balance_snapshots
+           (currency, bank_balance_minor, in_transit_minor, ledger_liabilities_minor)
+         VALUES ($1, $2, $3, $4)
+         RETURNING *`,
+        [currency, bankMinor.toString(), inTransitMinor.toString(), liabilitiesMinor.toString()],
+      );
+      const snap = snapRes.rows[0]!;
+      const diff = BigInt(snap.difference_minor as string);
+
+      if (diff !== 0n) {
+        await client.query(
+          `INSERT INTO sika.notifications
+             (user_id, channel, destination, template, variables, status, sent_at)
+           VALUES ($1, 'email', 'ops-alerts@sika.gh', 'pool_discrepancy_alert', $2::jsonb, 'sent', now())`,
+          [
+            actorId,
+            JSON.stringify({
+              snapshotId: snap.id,
+              currency,
+              differenceMinor: diff.toString(),
+            }),
+          ],
+        );
+
+        await this.logAudit(client, {
+          actorId,
+          action: 'pool_discrepancy.detected',
+          entityType: 'pool_balance_snapshot',
+          entityId: snap.id as string,
+          after: { differenceMinor: diff.toString(), currency },
+          ip,
+          userAgent,
+        });
+      }
+
+      return snap;
+    });
+  }
+
+  async clearPoolDiscrepancy(
+    actorId: string,
+    note: string,
+    ip?: string | null,
+    userAgent?: string | null,
+  ) {
+    return withTransaction(this.pool, async (client) => {
+      const latest = await client.query(
+        `SELECT * FROM sika.pool_balance_snapshots ORDER BY taken_at DESC LIMIT 1`,
+      );
+      if (latest.rowCount === 0) {
+        throw new NotFoundException('No pool balance snapshot found');
+      }
+      const snap = latest.rows[0]!;
+
+      await this.logAudit(client, {
+        actorId,
+        action: 'pool_discrepancy.cleared',
+        entityType: 'pool_balance_snapshot',
+        entityId: snap.id as string,
+        before: { differenceMinor: snap.difference_minor },
+        after: { cleared: true, note },
+        ip,
+        userAgent,
+      });
+
+      return { cleared: true, snapshotId: snap.id, note };
     });
   }
 }

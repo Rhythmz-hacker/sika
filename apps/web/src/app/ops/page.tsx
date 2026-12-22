@@ -131,10 +131,22 @@ export default function OpsConsolePage() {
   async function approvePayout(payoutId: string) {
     const res = await bffFetch(`/api/proxy/ops/payouts/${payoutId}/approve`, {
       method: 'POST',
-      body: JSON.stringify({ livemode: true }),
+      body: JSON.stringify({}),
     });
     if (!res.ok) {
       setError('Could not approve payout');
+      return;
+    }
+    await loadAll();
+  }
+
+  async function releaseBatch(batchId: string) {
+    const res = await bffFetch(`/api/proxy/ops/settlements/${batchId}/release`, {
+      method: 'POST',
+      body: JSON.stringify({ livemode: true }),
+    });
+    if (!res.ok) {
+      setError('Could not release held settlement batch');
       return;
     }
     await loadAll();
@@ -176,6 +188,8 @@ export default function OpsConsolePage() {
             <SikaButton
               key={id}
               type="button"
+              role="tab"
+              aria-selected={tab === id}
               variant={tab === id ? 'primary' : 'secondary'}
               onClick={() => setTab(id)}
             >
@@ -278,12 +292,17 @@ export default function OpsConsolePage() {
               ) : (
                 <ul className="space-y-2 text-sm">
                   {settlements.batches.map((b) => (
-                    <li key={b.id} className="flex justify-between border-b pb-2 last:border-b-0" style={{ borderColor: '#DDD2BE' }}>
+                    <li key={b.id} className="flex flex-wrap items-center justify-between gap-2 border-b pb-2 last:border-b-0" style={{ borderColor: '#DDD2BE' }}>
                       <span>
                         <strong>{b.organization_name}</strong> ({b.organization_public_id})
                       </span>
-                      <span>
+                      <span className="flex items-center gap-2">
                         {formatMinor(b.net_minor)} · <strong>{b.status}</strong>
+                        {b.status === 'held' && (
+                          <SikaButton type="button" variant="secondary" onClick={() => releaseBatch(b.id)}>
+                            Release Hold
+                          </SikaButton>
+                        )}
                       </span>
                     </li>
                   ))}
@@ -303,9 +322,9 @@ export default function OpsConsolePage() {
                         <code className="font-mono">{p.reference}</code> · {p.organization_name} ·{' '}
                         {formatMinor(p.amount_minor)} · <strong>{p.status}</strong>
                       </span>
-                      {p.status === 'initiated' && (
+                      {p.status === 'pending' && (
                         <SikaButton type="button" onClick={() => approvePayout(p.id)}>
-                          Approve & Pay
+                          Approve Payout
                         </SikaButton>
                       )}
                     </li>

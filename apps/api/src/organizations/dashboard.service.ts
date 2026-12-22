@@ -1,4 +1,10 @@
-import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
 import type pg from 'pg';
 import { LedgerService, withTransaction } from '@sika/ledger';
@@ -157,6 +163,43 @@ export class DashboardService {
     const reference = generateReference('PO');
 
     return withTransaction(this.pool, async (client) => {
+      // 1. Block payouts if any active settlement account was added/changed within 48 hours
+      const recentAccount = await client.query(
+        `SELECT id, created_at FROM sika.settlement_accounts
+         WHERE organization_id = $1
+           AND disabled_at IS NULL
+           AND created_at >= now() - interval '48 hours'
+         LIMIT 1`,
+        [orgId],
+      );
+      if (recentAccount.rowCount && recentAccount.rowCount > 0) {
+        throw new ForbiddenException(
+          'Payouts are blocked for 48 hours after adding or changing a payout account',
+        );
+      }
+
+      // 2. Block all payouts if latest daily pool check has an uncleared discrepancy
+      const poolSnap = await client.query(
+        `SELECT id, difference_minor, taken_at
+         FROM sika.pool_balance_snapshots
+         ORDER BY taken_at DESC
+         LIMIT 1`,
+      );
+      if (poolSnap.rowCount && poolSnap.rowCount > 0 && BigInt(poolSnap.rows[0]!.difference_minor) !== 0n) {
+        const cleared = await client.query(
+          `SELECT 1 FROM sika.audit_logs
+           WHERE action = 'pool_discrepancy.cleared'
+             AND created_at > $1
+           LIMIT 1`,
+          [poolSnap.rows[0]!.taken_at],
+        );
+        if (cleared.rowCount === 0) {
+          throw new ForbiddenException(
+            'Payouts are blocked due to an uncleared pool balance discrepancy',
+          );
+        }
+      }
+
       const saRes = await client.query(
         `SELECT id FROM sika.settlement_accounts
          WHERE id = $1 AND organization_id = $2 AND disabled_at IS NULL`,
@@ -176,16 +219,13 @@ export class DashboardService {
         allowNegative: false,
         name: `Org ${orgId} (live available)`,
       });
-      const clearingAcct = await this.ledger.ensureAccount(client, {
-        ownerType: 'organization',
-        ownerId: orgId,
-        purpose: 'payout_clearing',
-        currency: 'GHS',
-        livemode: true,
-        normalBalance: 'credit',
-        allowNegative: true,
-        name: `Org ${orgId} (live payout_clearing)`,
-      });
+
+      const availBal = await this.ledger.getBalance(client, availAcct.id);
+      if (availBal.availableMinor < amountMinor) {
+        throw new BadRequestException(
+          `Insufficient available balance for payout: requested=${amountMinor}, available=${availBal.availableMinor}`,
+        );
+      }
 
       const poRes = await client.query(
         `INSERT INTO sika.payouts
@@ -196,18 +236,12 @@ export class DashboardService {
       );
       const payout = poRes.rows[0]!;
 
-      await this.ledger.postJournal(client, {
-        type: 'payout',
-        description: `Payout ${reference}`,
-        currency: 'GHS',
-        livemode: true,
+      await this.ledger.placeHold(client, {
+        accountId: availAcct.id,
+        amountMinor,
+        reason: `Pending payout ${reference}`,
         sourceType: 'payout',
         sourceId: payout.id as string,
-        idempotencyKey: `payout:${payout.id as string}:request`,
-        lines: [
-          { accountId: availAcct.id, direction: 'debit', amountMinor },
-          { accountId: clearingAcct.id, direction: 'credit', amountMinor },
-        ],
       });
 
       return payout;

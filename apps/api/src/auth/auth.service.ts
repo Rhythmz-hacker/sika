@@ -429,7 +429,8 @@ export class AuthService implements OnModuleInit {
       }
     }
 
-    if (!deviceTrusted) {
+    const isOpsUser = (user.platform_role as string) !== 'none';
+    if (isOpsUser || !deviceTrusted) {
       const destination = (user.phone_e164 as string | null) ?? (user.email as string);
       const channel: OtpChannel = user.phone_e164 ? 'sms' : 'email';
       await this.requestOtp({ destination, purpose: 'login', channel });
@@ -685,31 +686,40 @@ export class AuthService implements OnModuleInit {
     const refreshToken = `sk_rt_${randomBytes(48).toString('base64url')}`;
     const refreshTokenHash = hashRefreshToken(refreshToken);
 
+    const isOpsUser = params.platformRole !== 'none';
+    const accessTtl = isOpsUser ? 30 * 60 : ACCESS_TTL_SECONDS;
+
     const sessionRes = await client.query(
-      `INSERT INTO sessions (user_id, device_id, refresh_token_hash, ip, user_agent, expires_at)
-       VALUES ($1, $2, $3, $4::inet, $5, now() + make_interval(days => $6))
-       RETURNING id`,
-      [
-        params.userId,
-        deviceId,
-        refreshTokenHash,
-        params.ip ?? null,
-        params.userAgent ?? null,
-        REFRESH_TTL_DAYS,
-      ],
+      isOpsUser
+        ? `INSERT INTO sessions (user_id, device_id, refresh_token_hash, ip, user_agent, expires_at)
+           VALUES ($1, $2, $3, $4::inet, $5, now() + interval '30 minutes')
+           RETURNING id`
+        : `INSERT INTO sessions (user_id, device_id, refresh_token_hash, ip, user_agent, expires_at)
+           VALUES ($1, $2, $3, $4::inet, $5, now() + make_interval(days => $6))
+           RETURNING id`,
+      isOpsUser
+        ? [params.userId, deviceId, refreshTokenHash, params.ip ?? null, params.userAgent ?? null]
+        : [
+            params.userId,
+            deviceId,
+            refreshTokenHash,
+            params.ip ?? null,
+            params.userAgent ?? null,
+            REFRESH_TTL_DAYS,
+          ],
     );
     const sessionId = sessionRes.rows[0]!.id as string;
 
     const accessToken = jwt.sign(
       { sub: params.userId, sid: sessionId, role: params.platformRole },
       this.config.jwtAccessSecret,
-      { expiresIn: ACCESS_TTL_SECONDS },
+      { expiresIn: accessTtl },
     );
 
     return {
       accessToken,
       refreshToken,
-      expiresIn: ACCESS_TTL_SECONDS,
+      expiresIn: accessTtl,
     };
   }
 }

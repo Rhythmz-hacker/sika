@@ -321,6 +321,38 @@ export class OrganizationsService {
       );
 
       const s = res.rows[0]!;
+
+      // Notify org owner via SMS and email about the 48-hour payout hold on new/changed payout accounts
+      const ownerRes = await client.query(
+        `SELECT u.id, u.phone_e164, u.email
+         FROM organization_members om
+         JOIN users u ON u.id = om.user_id
+         WHERE om.organization_id = $1 AND om.role = 'owner'
+         LIMIT 1`,
+        [orgId],
+      );
+      if (ownerRes.rowCount && ownerRes.rowCount > 0) {
+        const owner = ownerRes.rows[0]!;
+        const vars = JSON.stringify({
+          accountLast4: last4,
+          holdHours: 48,
+        });
+        if (owner.phone_e164) {
+          await client.query(
+            `INSERT INTO notifications (user_id, organization_id, channel, destination, template, variables, status, sent_at)
+             VALUES ($1, $2, 'sms', $3, 'payout_account_changed_48h_hold', $4::jsonb, 'sent', now())`,
+            [owner.id, orgId, owner.phone_e164, vars],
+          );
+        }
+        if (owner.email) {
+          await client.query(
+            `INSERT INTO notifications (user_id, organization_id, channel, destination, template, variables, status, sent_at)
+             VALUES ($1, $2, 'email', $3, 'payout_account_changed_48h_hold', $4::jsonb, 'sent', now())`,
+            [owner.id, orgId, owner.email, vars],
+          );
+        }
+      }
+
       return {
         id: s.id as string,
         kind: s.kind as string,

@@ -269,19 +269,128 @@ export class OpsController {
     );
   }
 
+  @Post('settlements/:batchId/release')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  releaseHeldSettlement(
+    @Param('batchId') batchId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { livemode?: boolean },
+    @Req() req: Request,
+  ) {
+    return this.ops.releaseHeldSettlement(
+      batchId,
+      actor.userId,
+      body?.livemode ?? true,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
   @Post('payouts/:payoutId/approve')
   @HttpCode(200)
   @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
   approvePayout(
     @Param('payoutId') payoutId: string,
     @CurrentUser() actor: AuthenticatedUser,
-    @Body() body: { livemode?: boolean },
     @Req() req: Request,
   ) {
     return this.ops.approvePayout(
       payoutId,
       actor.userId,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Post('payouts/:payoutId/send')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  sendPayout(
+    @Param('payoutId') payoutId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { livemode?: boolean },
+    @Req() req: Request,
+  ) {
+    return this.ops.sendPayout(
+      payoutId,
+      actor.userId,
       body?.livemode ?? true,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Post('payouts/:payoutId/paid')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  markPayoutPaid(
+    @Param('payoutId') payoutId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { livemode?: boolean },
+    @Req() req: Request,
+  ) {
+    return this.ops.markPayoutPaid(
+      payoutId,
+      actor.userId,
+      body?.livemode ?? true,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Post('payouts/:payoutId/fail-or-return')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  failOrReturnPayout(
+    @Param('payoutId') payoutId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { status: 'failed' | 'returned'; reason?: string; livemode?: boolean },
+    @Req() req: Request,
+  ) {
+    return this.ops.failOrReturnPayout(
+      payoutId,
+      actor.userId,
+      body.status,
+      body.reason,
+      body.livemode ?? true,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Post('pool-check')
+  @RequirePlatformRoles('finance_ops', 'ops_admin', 'super_admin')
+  runDailyPoolCheck(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body()
+    body: {
+      currency?: CurrencyCode;
+      livemode?: boolean;
+      bankBalanceMinor: number | string;
+      inTransitMinor?: number | string;
+    },
+    @Req() req: Request,
+  ) {
+    return this.ops.runDailyPoolCheck(
+      actor.userId,
+      body,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Post('pool-check/clear')
+  @HttpCode(200)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  clearPoolDiscrepancy(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { note: string },
+    @Req() req: Request,
+  ) {
+    return this.ops.clearPoolDiscrepancy(
+      actor.userId,
+      body.note,
       req.ip,
       req.headers['user-agent'],
     );
