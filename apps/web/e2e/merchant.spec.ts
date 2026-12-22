@@ -1,87 +1,204 @@
-import { expect, test } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
+import { createHmac, randomInt } from 'node:crypto';
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
 const API_URL = process.env.API_URL ?? 'http://127.0.0.1:4000';
+const SANDBOX_SECRET = process.env.SANDBOX_CALLBACK_SECRET ?? 'sika-dev-sandbox-callback-secret';
+
+function uniqueSuffix() {
+  return `${Date.now()}${randomInt(1000000, 9999999)}`;
+}
+
+async function expectNoSeriousA11yIssues(page: Page) {
+  const results = await new AxeBuilder({ page }).analyze();
+  const blocking = results.violations.filter(
+    (v) => v.impact === 'serious' || v.impact === 'critical',
+  );
+  expect(
+    blocking,
+    `Axe serious/critical violations on ${page.url()}: ${JSON.stringify(
+      blocking.map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.length })),
+      null,
+      2,
+    )}`,
+  ).toEqual([]);
+}
+
+async function createMerchantViaApi(request: APIRequestContext, tag: string) {
+  const email = `e2e-${tag}@kitchen.gh`;
+  const phone = `024${tag.slice(-7)}`;
+  const password = 'StrongPassword123!';
+
+  const regRes = await request.post(`${API_URL}/v1/auth/register`, {
+    data: {
+      fullName: `Afua ${tag}`,
+      email,
+      phone,
+      password,
+      deviceFingerprint: `api-fp-${tag}`,
+    },
+  });
+  expect(regRes.status()).toBe(201);
+  const reg = (await regRes.json()) as {
+    tokens: { accessToken: string };
+  };
+
+  const orgRes = await request.post(`${API_URL}/v1/organizations`, {
+    headers: { Authorization: `Bearer ${reg.tokens.accessToken}` },
+    data: {
+      type: 'merchant',
+      displayName: `Afua Kitchen ${tag}`,
+    },
+  });
+  expect(orgRes.status()).toBe(201);
+  const org = (await orgRes.json()) as { id: string };
+
+  return { email, phone, password, accessToken: reg.tokens.accessToken, orgId: org.id };
+}
+
+async function signInInBrowser(
+  page: Page,
+  request: APIRequestContext,
+  creds: { email: string; phone: string; password: string },
+) {
+  await page.goto('/login');
+  await expectNoSeriousA11yIssues(page);
+
+  await page.fill('input[name="identifier"]', creds.email);
+  await page.fill('input[name="password"]', creds.password);
+  await page.click('button[type="submit"]');
+
+  await expect(page.getByText('New device check')).toBeVisible();
+  await expectNoSeriousA11yIssues(page);
+
+  const otpRes = await request.get(
+    `${API_URL}/v1/auth/test-otp?destination=${encodeURIComponent(creds.phone)}`,
+  );
+  expect(otpRes.ok()).toBe(true);
+  const { code } = (await otpRes.json()) as { code: string };
+  expect(code).toMatch(/^\d{6}$/);
+
+  await page.fill('input[name="otpCode"]', code);
+  await page.click('button[type="submit"]');
+  await expect(page).toHaveURL(/\/dashboard$/);
+}
 
 test.describe('Sika Merchant Web E2E', () => {
-  test('4-step sign-up, new-device SMS OTP sign-in, API key creation, and viewing a test payment', async ({
+  test('1. 4-step merchant sign-up sets SameSite=Strict httpOnly cookies and passes axe', async ({
     page,
     context,
-    request,
   }) => {
-    const ts = Date.now();
-    const email = `e2e-${ts}@kitchen.gh`;
-    const phone = `024${String(ts).slice(-7)}`;
+    const tag = uniqueSuffix();
+    const email = `signup-${tag}@kitchen.gh`;
+    const phone = `024${tag.slice(-7)}`;
     const password = 'StrongPassword123!';
 
-    // 1. 4-step Merchant Sign-up
     await page.goto('/signup');
+    await expectNoSeriousA11yIssues(page);
+
     await page.fill('input[name="fullName"]', 'Afua Serwaa');
     await page.fill('input[name="email"]', email);
     await page.fill('input[name="phone"]', phone);
     await page.fill('input[name="password"]', password);
     await page.click('button[type="submit"]');
 
-    // Step 2: Business
     await expect(page.getByText('Step 2 of 4: Business')).toBeVisible();
-    await page.fill('input[name="displayName"]', "Afua's Kitchen E2E");
+    await expectNoSeriousA11yIssues(page);
+    await page.fill('input[name="displayName"]', `Afua Kitchen ${tag}`);
     await page.click('button[type="submit"]');
 
-    // Step 3: Payouts (MoMo first)
     await expect(page.getByText('Step 3 of 4: Payouts')).toBeVisible();
+    await expectNoSeriousA11yIssues(page);
     await page.fill('input[name="accountNumber"]', '0244123456');
     await page.click('button[type="submit"]');
 
-    // Step 4: Done
     await expect(page.getByText('Ayekoo!')).toBeVisible();
     await expect(page.getByText('VERIFIED MOMO (3456)')).toBeVisible();
+    await expectNoSeriousA11yIssues(page);
     await page.click('button:has-text("Go to Dashboard")');
 
     await expect(page).toHaveURL(/\/dashboard$/);
     await expect(page.getByTestId('test-mode-banner')).toBeVisible();
+    await expectNoSeriousA11yIssues(page);
 
-    // Verify session is in httpOnly cookies, NEVER localStorage
     const lsLength = await page.evaluate(() => window.localStorage.length);
     expect(lsLength).toBe(0);
     const cookies = await context.cookies();
     const accessCookie = cookies.find((c) => c.name === 'sika_access');
+    const refreshCookie = cookies.find((c) => c.name === 'sika_refresh');
+    const csrfCookie = cookies.find((c) => c.name === 'sika_csrf');
     expect(accessCookie?.httpOnly).toBe(true);
+    expect(accessCookie?.sameSite).toBe('Strict');
+    expect(refreshCookie?.httpOnly).toBe(true);
+    expect(refreshCookie?.sameSite).toBe('Strict');
+    expect(csrfCookie?.sameSite).toBe('Strict');
+  });
 
-    // 2. Sign out and clear device cookie -> Sign in from a new device (triggers SMS OTP)
-    await page.click('button:has-text("Sign out")');
-    await expect(page).toHaveURL(/\/login$/);
-    await context.clearCookies();
+  test('2. sign-in with new-device SMS OTP sets SameSite=Strict cookies and passes axe', async ({
+    page,
+    context,
+    request,
+  }) => {
+    const tag = uniqueSuffix();
+    const creds = await createMerchantViaApi(request, tag);
 
-    await page.fill('input[name="identifier"]', email);
-    await page.fill('input[name="password"]', password);
-    await page.click('button[type="submit"]');
+    await signInInBrowser(page, request, creds);
+    await expect(page.getByTestId('test-mode-banner')).toBeVisible();
+    await expectNoSeriousA11yIssues(page);
 
-    await expect(page.getByText('New device check')).toBeVisible();
-    const otpRes = await request.get(`${API_URL}/v1/auth/test-otp?destination=${encodeURIComponent(phone)}`);
-    expect(otpRes.ok()).toBe(true);
-    const { code } = (await otpRes.json()) as { code: string };
-    expect(code).toMatch(/^\d{6}$/);
+    const cookies = await context.cookies();
+    const accessCookie = cookies.find((c) => c.name === 'sika_access');
+    expect(accessCookie?.httpOnly).toBe(true);
+    expect(accessCookie?.sameSite).toBe('Strict');
+  });
 
-    await page.fill('input[name="otpCode"]', code);
-    await page.click('button[type="submit"]');
-    await expect(page).toHaveURL(/\/dashboard$/);
+  test('3. create API key (shown once then masked) and send test webhook on developers page', async ({
+    page,
+    request,
+  }) => {
+    const tag = uniqueSuffix();
+    const creds = await createMerchantViaApi(request, tag);
+    await signInInBrowser(page, request, creds);
 
-    // 3. Create an API key -> secret shown once with copy button, hidden after reload
-    await page.click('a:has-text("API & Webhooks")');
+    await page.goto('/dashboard/developers');
     await expect(page).toHaveURL(/\/dashboard\/developers$/);
-    await page.click('button:has-text("Create Test API Key")');
+    await expectNoSeriousA11yIssues(page);
 
+    await page.click('button:has-text("Create Test API Key")');
     await expect(page.getByTestId('one-time-secret-box')).toBeVisible();
     const secretKey = (await page.getByTestId('one-time-secret-value').textContent())?.trim() ?? '';
     expect(secretKey).toMatch(/^sk_test_/);
 
     await page.reload();
     await expect(page.getByTestId('one-time-secret-box')).toHaveCount(0);
+    await expect(page.getByText(/sk_test_/)).toBeVisible();
 
-    // 4. Create a test payment using sk_test_ and view it in /dashboard/payments
+    await page.fill('input[type="url"]', 'https://example.com/webhooks/sika');
+    await page.click('button:has-text("Add Endpoint")');
+    await expect(page.getByText('https://example.com/webhooks/sika')).toBeVisible();
+
+    const sendTestBtn = page.getByRole('button', { name: 'Send test webhook' }).first();
+    await expect(sendTestBtn).toBeVisible();
+    await sendTestBtn.click();
+    await expect(page.getByText('webhook.test')).toBeVisible();
+    await expectNoSeriousA11yIssues(page);
+  });
+
+  test('4. view a test payment detail page and refund it', async ({ page, request }) => {
+    const tag = uniqueSuffix();
+    const creds = await createMerchantViaApi(request, tag);
+
+    const keyRes = await request.post(`${API_URL}/v1/organizations/${creds.orgId}/api-keys`, {
+      headers: { Authorization: `Bearer ${creds.accessToken}` },
+      data: { name: 'E2E Payment Key', livemode: false },
+    });
+    expect(keyRes.status()).toBe(201);
+    const { secretKey } = (await keyRes.json()) as { secretKey: string };
+
     const payRes = await request.post(`${API_URL}/v1/payments`, {
       headers: {
         Authorization: `Bearer ${secretKey}`,
-        'Idempotency-Key': `e2e-pay-${ts}`,
+        'Idempotency-Key': `e2e-pay-${tag}`,
       },
       data: {
         amountMinor: 24500,
@@ -91,12 +208,61 @@ test.describe('Sika Merchant Web E2E', () => {
       },
     });
     expect(payRes.status()).toBe(201);
-    const payment = (await payRes.json()) as { reference: string };
+    const payment = (await payRes.json()) as {
+      reference: string;
+      providerReference: string;
+    };
 
-    await page.click('a:has-text("Payments")');
+    const cbBody = JSON.stringify({
+      providerReference: payment.providerReference,
+      status: 'succeeded',
+      amountMinor: 24500,
+      currency: 'GHS',
+    });
+    const cbSig = createHmac('sha256', SANDBOX_SECRET).update(cbBody).digest('hex');
+    const cbRes = await request.post(`${API_URL}/v1/callbacks/sandbox_aggregator`, {
+      headers: {
+        'Content-Type': 'application/json',
+        'x-sika-sandbox-signature': cbSig,
+      },
+      data: cbBody,
+    });
+    expect(cbRes.status()).toBe(200);
+
+    await expect
+      .poll(
+        async () => {
+          const r = await request.get(
+            `${API_URL}/v1/organizations/${creds.orgId}/payments/${payment.reference}?livemode=false`,
+            { headers: { Authorization: `Bearer ${creds.accessToken}` } },
+          );
+          if (!r.ok()) return '';
+          const d = (await r.json()) as { payment: { status: string } };
+          return d.payment.status;
+        },
+        { timeout: 10_000 },
+      )
+      .toBe('succeeded');
+
+    await signInInBrowser(page, request, creds);
+
+    await page.goto('/dashboard/payments');
     await expect(page).toHaveURL(/\/dashboard\/payments$/);
     await expect(page.getByTestId('test-mode-banner')).toBeVisible();
     await expect(page.getByText(payment.reference)).toBeVisible();
     await expect(page.getByText('₵245.00')).toBeVisible();
+    await expectNoSeriousA11yIssues(page);
+
+    await page.click(`a:has-text("${payment.reference}")`);
+    await expect(page).toHaveURL(new RegExp(`/dashboard/payments/${payment.reference}$`));
+    await expectNoSeriousA11yIssues(page);
+
+    await page.fill('input[name="refundAmountGhs"]', '100.00');
+    const refundBtn = page.getByRole('button', { name: 'Refund Payment' });
+    await expect(refundBtn).toBeVisible();
+    await refundBtn.click();
+
+    await expect(page.getByText(/Refund RF-/)).toBeVisible();
+    await expectNoSeriousA11yIssues(page);
   });
 });

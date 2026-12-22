@@ -42,4 +42,14 @@ export class WebhooksController {
   resendEvent(@Param('orgId') orgId: string, @Param('eventId') eventId: string) {
     return this.webhooks.resendEvent(orgId, eventId);
   }
+
+  @Post('webhook-endpoints/:endpointId/test')
+  @HttpCode(200)
+  @RequireOrgRoles('owner', 'admin', 'developer')
+  sendTestWebhook(
+    @Param('orgId') orgId: string,
+    @Param('endpointId') endpointId: string,
+  ) {
+    return this.webhooks.sendTestWebhook(orgId, endpointId);
+  }
 }

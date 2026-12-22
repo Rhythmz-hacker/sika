@@ -18,14 +18,14 @@ export function setSessionCookies(
   res.cookies.set(ACCESS_COOKIE, tokens.accessToken, {
     httpOnly: true,
     secure: IS_PROD,
-    sameSite: 'lax',
+    sameSite: 'strict',
     path: '/',
     maxAge: 15 * 60,
   });
   res.cookies.set(REFRESH_COOKIE, tokens.refreshToken, {
     httpOnly: true,
     secure: IS_PROD,
-    sameSite: 'lax',
+    sameSite: 'strict',
     path: '/',
     maxAge: 30 * 24 * 60 * 60,
   });
@@ -33,7 +33,7 @@ export function setSessionCookies(
   res.cookies.set(CSRF_COOKIE, csrfToken, {
     httpOnly: false,
     secure: IS_PROD,
-    sameSite: 'lax',
+    sameSite: 'strict',
     path: '/',
     maxAge: 30 * 24 * 60 * 60,
   });

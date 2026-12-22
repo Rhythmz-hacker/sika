@@ -32,7 +32,7 @@ export async function POST(req: NextRequest) {
     res.cookies.set(DEVICE_COOKIE, fp, {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
+      sameSite: 'strict',
       path: '/',
       maxAge: 365 * 24 * 60 * 60,
     });

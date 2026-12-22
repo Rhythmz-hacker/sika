@@ -10,7 +10,7 @@ import type { Request } from 'express';
 import { Redis } from 'ioredis';
 import { REDIS_CLIENT } from '../redis/redis.module.js';
 
-const AUTH_IP_LIMIT = 30;
+const AUTH_IP_LIMIT = Number(process.env.AUTH_IP_RATE_LIMIT ?? 30);
 const AUTH_IP_WINDOW_SECONDS = 60;
 
 @Injectable()

@@ -96,4 +96,38 @@ export class WebhooksService {
 
     return { queued: true, eventId };
   }
+
+  async sendTestWebhook(orgId: string, endpointId: string) {
+    const epRes = await this.pool.query(
+      `SELECT id, livemode, enabled
+       FROM sika.webhook_endpoints
+       WHERE id = $1 AND organization_id = $2`,
+      [endpointId, orgId],
+    );
+    if (epRes.rowCount === 0) {
+      throw new NotFoundException('Webhook endpoint not found');
+    }
+    const ep = epRes.rows[0]!;
+    const evRes = await this.pool.query(
+      `INSERT INTO sika.events (organization_id, livemode, type, entity_type, entity_id, payload)
+       VALUES ($1, $2, 'webhook.test', 'webhook_endpoint', $3, $4::jsonb)
+       RETURNING id`,
+      [
+        orgId,
+        ep.livemode,
+        endpointId,
+        JSON.stringify({ test: true, endpointId, sentAt: new Date().toISOString() }),
+      ],
+    );
+    const eventId = evRes.rows[0]!.id as string;
+
+    await this.pool.query(
+      `INSERT INTO sika.webhook_deliveries (event_id, endpoint_id, status, next_attempt_at)
+       VALUES ($1, $2, 'pending', now())
+       ON CONFLICT (event_id, endpoint_id) DO NOTHING`,
+      [eventId, endpointId],
+    );
+
+    return { queued: true, eventId, endpointId, type: 'webhook.test' };
+  }
 }

@@ -106,6 +106,20 @@ export default function DevelopersPage() {
     });
   }
 
+  async function handleSendTestWebhook(endpointId: string) {
+    if (!org) return;
+    setError('');
+    const res = await bffFetch<{ message?: string }>(
+      `/api/proxy/organizations/${org.id}/webhook-endpoints/${endpointId}/test`,
+      { method: 'POST' },
+    );
+    if (!res.ok) {
+      setError(res.data?.message ?? 'Could not send test webhook');
+      return;
+    }
+    await loadAll();
+  }
+
   return (
     <div className="space-y-6">
       <h1 className="text-2xl font-bold">API Keys & Webhooks</h1>
@@ -187,8 +201,17 @@ export default function DevelopersPage() {
         </form>
         <ul className="space-y-2 text-sm">
           {endpoints.map((ep) => (
-            <li key={ep.id} className="font-mono text-xs border-b pb-2 last:border-b-0" style={{ borderColor: '#DDD2BE' }}>
-              {ep.url} ({ep.livemode ? 'live' : 'test'})
+            <li key={ep.id} className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs border-b pb-2 last:border-b-0" style={{ borderColor: '#DDD2BE' }}>
+              <span>
+                {ep.url} ({ep.livemode ? 'live' : 'test'})
+              </span>
+              <SikaButton
+                variant="secondary"
+                type="button"
+                onClick={() => handleSendTestWebhook(ep.id)}
+              >
+                Send test webhook
+              </SikaButton>
             </li>
           ))}
         </ul>

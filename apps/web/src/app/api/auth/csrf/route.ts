@@ -10,7 +10,7 @@ export async function GET(req: NextRequest) {
     res.cookies.set(CSRF_COOKIE, csrfToken, {
       httpOnly: false,
       secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
+      sameSite: 'strict',
       path: '/',
       maxAge: 30 * 24 * 60 * 60,
     });
