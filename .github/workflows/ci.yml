@@ -86,3 +86,20 @@ jobs:
           createdb -h localhost -U sika sika_schema_test
           psql -h localhost -U sika -d sika_schema_test -v ON_ERROR_STOP=1 -f migrations/0001_sika_schema.sql
           psql -h localhost -U sika -d sika_schema_test -v ON_ERROR_STOP=1 -f test_schema.sql
+
+  deploy-dev:
+    needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Coolify dev deployment
+        env:
+          COOLIFY_DEPLOY_TOKEN: ${{ secrets.COOLIFY_DEPLOY_TOKEN }}
+        run: |
+          if [ -z "$COOLIFY_DEPLOY_TOKEN" ]; then
+            echo "COOLIFY_DEPLOY_TOKEN not set; skipping Coolify dev auto-deploy."
+            exit 0
+          fi
+          curl -fsS -X POST "https://coolify-sika.4.245.16.85.sslip.io/api/v1/deploy?uuid=va22mkcjfgj0shxjkvlgvq3q&force=false" \
+            -H "Authorization: Bearer ${COOLIFY_DEPLOY_TOKEN}" \
+            -H "Accept: application/json"
