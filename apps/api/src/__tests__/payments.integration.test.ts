@@ -545,4 +545,70 @@ describe('PaymentsModule & SandboxAggregator (Phase 5 integration)', () => {
 
     await assertLedgerBalanced();
   });
+
+  it('automatically creates events for payment.succeeded, payment.failed, payment.expired, refund.succeeded, and refund.failed', async () => {
+    const { orgId, skTest } = await setupMerchantWithTestKey('all-events');
+
+    // 1. payment.succeeded + refund.failed + refund.succeeded
+    const p1 = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'ev-p1')
+      .send({ amountMinor: 10000, rail: 'mtn_momo', payerPhone: '0244123456' })
+      .expect(201);
+    const cb1 = { providerReference: p1.body.providerReference, status: 'succeeded' };
+    await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', SandboxAggregatorAdapter.signCallbackBody(cb1, callbackSecret))
+      .send(cb1)
+      .expect(200);
+    await paymentsService.flushPendingCallbacks();
+
+    await request(app.getHttpServer())
+      .post(`/v1/payments/${p1.body.reference as string}/refunds`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'ev-rf-fail')
+      .send({ amountMinor: 1000, reason: '__fail_refund__' })
+      .expect(201);
+
+    await request(app.getHttpServer())
+      .post(`/v1/payments/${p1.body.reference as string}/refunds`)
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'ev-rf-ok')
+      .send({ amountMinor: 1000, reason: 'ok' })
+      .expect(201);
+
+    // 2. payment.failed
+    await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'ev-p2-fail')
+      .send({ amountMinor: 5000, rail: 'mtn_momo', payerPhone: '0244120000' })
+      .expect(201);
+
+    // 3. payment.expired
+    const p3 = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', 'ev-p3-exp')
+      .send({ amountMinor: 5000, rail: 'mtn_momo', payerPhone: '0244129999' })
+      .expect(201);
+    await pool.query(`UPDATE sika.payments SET expires_at = now() - interval '1 minute' WHERE id = $1`, [
+      p3.body.id,
+    ]);
+    await paymentsService.expireTimedOutPayments();
+
+    const evRes = await pool.query(
+      `SELECT DISTINCT type FROM sika.events WHERE organization_id = $1`,
+      [orgId],
+    );
+    const types = evRes.rows.map((r) => r.type as string).sort();
+    expect(types).toEqual([
+      'payment.expired',
+      'payment.failed',
+      'payment.succeeded',
+      'refund.failed',
+      'refund.succeeded',
+    ]);
+  });
 });

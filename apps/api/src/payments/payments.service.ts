@@ -291,6 +291,19 @@ export class PaymentsService {
       return updated.rows[0]!;
     });
 
+    if (finalPayment.status === 'failed') {
+      await withTransaction(this.pool, (client) =>
+        this.emitEvent(client, {
+          organizationId: ctx.organizationId,
+          livemode: ctx.livemode,
+          type: 'payment.failed',
+          entityType: 'payment',
+          entityId: finalPayment.id as string,
+          payload: this.mapPayment(finalPayment),
+        }),
+      );
+    }
+
     return {
       ...this.mapPayment(finalPayment),
       providerReference: providerResult.providerReference,
@@ -425,6 +438,21 @@ export class PaymentsService {
           [adapterRes.providerReference, refundRow.id],
         );
         await this.ledger.releaseHold(client, holdId);
+        await this.emitEvent(client, {
+          organizationId: ctx.organizationId,
+          livemode,
+          type: 'refund.failed',
+          entityType: 'refund',
+          entityId: refundRow.id as string,
+          payload: {
+            id: refundRow.id,
+            reference: refundRef,
+            paymentId: payment.id,
+            paymentReference: payment.reference,
+            amountMinor: refundAmount.toString(),
+            currency,
+          },
+        });
       });
       return {
         id: refundRow.id as string,
@@ -468,6 +496,22 @@ export class PaymentsService {
           { accountId: debitAccountId, direction: 'debit', amountMinor: refundAmount },
           { accountId: clearing.id, direction: 'credit', amountMinor: refundAmount },
         ],
+      });
+
+      await this.emitEvent(client, {
+        organizationId: ctx.organizationId,
+        livemode,
+        type: 'refund.succeeded',
+        entityType: 'refund',
+        entityId: refundRow.id as string,
+        payload: {
+          id: refundRow.id,
+          reference: refundRef,
+          paymentId: payment.id,
+          paymentReference: payment.reference,
+          amountMinor: refundAmount.toString(),
+          currency,
+        },
       });
 
       return {
@@ -734,6 +778,21 @@ export class PaymentsService {
             `UPDATE payment_attempts SET status = 'failed', completed_at = COALESCE(completed_at, now()) WHERE id = $1`,
             [attempt.id],
           );
+          await this.emitEvent(client, {
+            organizationId: payment.organization_id as string,
+            livemode: payment.livemode as boolean,
+            type: 'payment.failed',
+            entityType: 'payment',
+            entityId: payment.id as string,
+            payload: {
+              id: payment.id,
+              reference: payment.reference,
+              amountMinor: String(payment.amount_minor),
+              currency: payment.currency,
+              rail: payment.rail,
+              failureCode: parsed.failureCode ?? 'provider_failed',
+            },
+          });
         }
       }
 
@@ -754,7 +813,7 @@ export class PaymentsService {
          WHERE status IN ('initiated', 'requires_action', 'pending')
            AND expires_at IS NOT NULL
            AND expires_at <= now()
-         RETURNING id`,
+         RETURNING id, organization_id, livemode, reference, amount_minor, currency, rail`,
       );
       if (res.rowCount && res.rowCount > 0) {
         const ids = res.rows.map((r) => r.id as string);
@@ -764,6 +823,22 @@ export class PaymentsService {
            WHERE payment_id = ANY($1::uuid[]) AND status IN ('sent', 'pending')`,
           [ids],
         );
+        for (const p of res.rows) {
+          await this.emitEvent(client, {
+            organizationId: p.organization_id as string,
+            livemode: p.livemode as boolean,
+            type: 'payment.expired',
+            entityType: 'payment',
+            entityId: p.id as string,
+            payload: {
+              id: p.id,
+              reference: p.reference,
+              amountMinor: String(p.amount_minor),
+              currency: p.currency,
+              rail: p.rail,
+            },
+          });
+        }
       }
       return res.rowCount ?? 0;
     });

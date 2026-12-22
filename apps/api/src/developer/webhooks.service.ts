@@ -1,7 +1,7 @@
 import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import type pg from 'pg';
-import { encryptField } from '@sika/shared';
+import { encryptField, SsrfBlockedError, validateWebhookUrl } from '@sika/shared';
 import { loadConfig } from '../config.js';
 import { PG_POOL } from '../database/database.module.js';
 
@@ -17,6 +17,14 @@ export class WebhooksService {
   ) {
     if (!input.url || !input.url.startsWith('https://')) {
       throw new BadRequestException('Webhook URL must start with https://');
+    }
+    try {
+      await validateWebhookUrl(input.url);
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        throw new BadRequestException(err.message);
+      }
+      throw err;
     }
 
     const signingSecret = `whsec_${randomBytes(24).toString('base64url')}`;

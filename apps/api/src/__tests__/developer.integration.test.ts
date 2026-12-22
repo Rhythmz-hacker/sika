@@ -359,19 +359,31 @@ describe('DeveloperModule (Phase 4 integration)', () => {
     expect(logRes.rows[0]!.duration_ms).toBeGreaterThanOrEqual(0);
   });
 
-  it('creates webhook endpoints (https only) and allows resending events', async () => {
+  it('creates webhook endpoints (https only, SSRF-protected) and allows resending events', async () => {
     const { token, orgId } = await createMerchantOrg('webhooks-api');
 
     await request(app.getHttpServer())
       .post(`/v1/organizations/${orgId}/webhook-endpoints`)
       .set('Authorization', `Bearer ${token}`)
-      .send({ url: 'http://insecure.example.com/hook', livemode: false })
+      .send({ url: 'http://93.184.216.34/hook', livemode: false })
+      .expect(400);
+
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/webhook-endpoints`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ url: 'https://127.0.0.1/hook', livemode: false })
+      .expect(400);
+
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/webhook-endpoints`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ url: 'https://169.254.169.254/latest', livemode: false })
       .expect(400);
 
     const ep = await request(app.getHttpServer())
       .post(`/v1/organizations/${orgId}/webhook-endpoints`)
       .set('Authorization', `Bearer ${token}`)
-      .send({ url: 'https://merchant.example.com/sika-hook', livemode: false })
+      .send({ url: 'https://93.184.216.34/sika-hook', livemode: false })
       .expect(201);
     expect(ep.body.signingSecret).toMatch(/^whsec_/);
 

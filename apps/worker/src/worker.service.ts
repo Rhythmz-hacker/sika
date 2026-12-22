@@ -1,14 +1,72 @@
+import https from 'node:https';
 import type pg from 'pg';
 import { LedgerService, withTransaction } from '@sika/ledger';
 import { SandboxAggregatorAdapter, type PaymentProviderAdapter } from '@sika/providers';
 import {
   decryptField,
   signHmacSha256,
+  SsrfBlockedError,
   toMinorUnits,
+  validateWebhookUrl,
   type CurrencyCode,
+  type ValidatedWebhookTarget,
 } from '@sika/shared';
 
 const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+const MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
+const WEBHOOK_TIMEOUT_MS = 10_000;
+
+export type WebhookTransport = (
+  target: ValidatedWebhookTarget,
+  body: string,
+  signatureHeader: string,
+) => Promise<{ status: number; ok: boolean }>;
+
+function defaultHttpsTransport(
+  target: ValidatedWebhookTarget,
+  body: string,
+  signatureHeader: string,
+): Promise<{ status: number; ok: boolean }> {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        host: target.resolvedIp,
+        port: target.port,
+        path: `${target.url.pathname}${target.url.search}`,
+        method: 'POST',
+        servername: target.hostname, // SNI matches original hostname
+        timeout: WEBHOOK_TIMEOUT_MS,
+        headers: {
+          Host: target.url.host,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+          'Sika-Signature': signatureHeader,
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        let receivedBytes = 0;
+        res.on('data', (chunk: Buffer) => {
+          receivedBytes += chunk.length;
+          if (receivedBytes > MAX_WEBHOOK_RESPONSE_BYTES) {
+            res.destroy(new Error('Webhook response exceeded 64 KB cap'));
+          }
+        });
+        res.on('end', () => {
+          // Do not follow 3xx redirects; only 2xx is ok
+          resolve({ status, ok: status >= 200 && status < 300 });
+        });
+        res.on('error', reject);
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Webhook request timed out after 10s'));
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
 
 export class WorkerService {
   private readonly ledger = new LedgerService();
@@ -18,6 +76,7 @@ export class WorkerService {
     private readonly appPool: pg.Pool,
     private readonly migrationPool: pg.Pool | null,
     private readonly encryptionKeyHex: string,
+    private readonly transport: WebhookTransport = defaultHttpsTransport,
   ) {
     const sandbox = new SandboxAggregatorAdapter();
     this.adapters = new Map<string, PaymentProviderAdapter>([
@@ -259,20 +318,18 @@ export class WorkerService {
         let ok = false;
 
         try {
-          const resp = await fetch(d.url as string, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Sika-Signature': signatureHeader,
-            },
-            body: bodyStr,
-            signal: AbortSignal.timeout(10000),
-          });
+          const target = await validateWebhookUrl(d.url as string);
+          const resp = await this.transport(target, bodyStr, signatureHeader);
           httpStatus = resp.status;
           ok = resp.ok;
           if (!ok) errorMsg = `HTTP ${resp.status}`;
         } catch (err: unknown) {
-          errorMsg = err instanceof Error ? err.message : 'Network error';
+          errorMsg =
+            err instanceof SsrfBlockedError
+              ? `SSRF blocked: ${err.message}`
+              : err instanceof Error
+                ? err.message
+                : 'Network error';
         }
 
         if (ok) {

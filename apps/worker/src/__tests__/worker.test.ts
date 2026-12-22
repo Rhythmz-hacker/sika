@@ -4,7 +4,7 @@ import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createPool } from '@sika/ledger';
 import { encryptField, verifyHmacSha256 } from '@sika/shared';
-import { WorkerService } from '../worker.service.js';
+import { WorkerService, type WebhookTransport } from '../worker.service.js';
 
 const APP_DB_URL =
   process.env.DATABASE_URL ?? 'postgresql://sika_app:sika_app_dev_password@localhost:5432/sika';
@@ -60,8 +60,19 @@ describe('WorkerService (Phase 6 integration)', () => {
   beforeAll(async () => {
     appPool = createPool(APP_DB_URL);
     migrationPool = new pg.Pool({ connectionString: MIGRATION_DB_URL });
-    worker = new WorkerService(appPool, migrationPool, ENC_KEY);
     receiver = await startWebhookReceiver();
+    const testTransport: WebhookTransport = async (_target, body, signatureHeader) => {
+      const resp = await fetch(receiver.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Sika-Signature': signatureHeader,
+        },
+        body,
+      });
+      return { status: resp.status, ok: resp.ok };
+    };
+    worker = new WorkerService(appPool, migrationPool, ENC_KEY, testTransport);
   });
 
   afterAll(async () => {
@@ -155,24 +166,15 @@ describe('WorkerService (Phase 6 integration)', () => {
       [orgId, `MID-${Math.floor(100000 + Math.random() * 899999)}`],
     );
 
-    // Note: schema requires https:// on webhook_endpoints.url; for local HTTP test we temporarily use https URL or test failure/success
-    // Wait: sika_schema.sql has CHECK (url ~ '^https://'). Let's test failure + gave_up against https://127.0.0.1:1 (connection refused) AND test signing via local receiver or fetch mock!
     const epRes = await appPool.query(
       `INSERT INTO sika.webhook_endpoints (organization_id, livemode, url, signing_secret_ciphertext, event_types)
-       VALUES ($1, false, $2, $3, '{*}')
+       VALUES ($1, false, 'https://93.184.216.34/webhook', $2, '{*}')
        RETURNING id`,
-      [orgId, `https://${receiver.url.replace('http://', '')}`, ciphertext],
+      [orgId, ciphertext],
     );
     const endpointId = epRes.rows[0]!.id as string;
 
-    // 1. Test successful signed delivery by intercepting global fetch to route https://127.0.0.1:... -> http://127.0.0.1:...
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-      const u = String(input).replace('https://', 'http://');
-      return origFetch(u, init);
-    }) as typeof fetch;
-
-    try {
+    {
       const ev1 = await appPool.query(
         `INSERT INTO sika.events (organization_id, livemode, type, entity_type, entity_id, payload)
          VALUES ($1, false, 'payment.succeeded', 'payment', $2, '{"amountMinor":"1000"}'::jsonb)
@@ -249,12 +251,13 @@ describe('WorkerService (Phase 6 integration)', () => {
       );
       expect(notif.rowCount).toBe(1);
       expect(notif.rows[0]!.destination).toBe('alerts@merchant.gh');
-    } finally {
-      globalThis.fetch = origFetch;
     }
   });
 
   it('creates monthly partitions for api_request_logs and audit_logs using MIGRATION_DATABASE_URL idempotently', async () => {
+    await migrationPool.query(
+      `DROP TABLE IF EXISTS sika.api_request_logs_2030_06, sika.api_request_logs_2030_07, sika.audit_logs_2030_06, sika.audit_logs_2030_07`,
+    );
     const futureDate = new Date(Date.UTC(2030, 5, 15)); // June 2030 & July 2030
     const created1 = await worker.ensureMonthlyPartitions(futureDate);
     expect(created1).toContain('api_request_logs_2030_06');
