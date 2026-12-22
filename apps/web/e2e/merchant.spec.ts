@@ -150,6 +150,10 @@ test.describe('Sika Merchant Web E2E', () => {
     const accessCookie = cookies.find((c) => c.name === 'sika_access');
     expect(accessCookie?.httpOnly).toBe(true);
     expect(accessCookie?.sameSite).toBe('Strict');
+
+    // Visiting /login while signed in must redirect back to /dashboard
+    await page.goto('/login');
+    await expect(page).toHaveURL(/\/dashboard$/);
   });
 
   test('3. create API key (shown once then masked) and send test webhook on developers page', async ({

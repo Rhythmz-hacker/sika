@@ -27,8 +27,15 @@ export default function LoginPage() {
     const reason = params.get('reason');
     if (reason && REASON_MESSAGES[reason]) {
       setNotice(REASON_MESSAGES[reason]);
+      return;
     }
-  }, []);
+    // Also redirect away if a valid session exists (e.g. browser Back / bfcache)
+    void bffFetch('/api/proxy/auth/me').then((res) => {
+      if (res.ok) {
+        router.replace('/dashboard');
+      }
+    });
+  }, [router]);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -54,7 +61,7 @@ export default function LoginPage() {
         return;
       }
 
-      router.push('/dashboard');
+      router.replace('/dashboard');
     } finally {
       setLoading(false);
     }
@@ -77,7 +84,7 @@ export default function LoginPage() {
         setError(res.data?.message ?? 'Invalid OTP code');
         return;
       }
-      router.push('/dashboard');
+      router.replace('/dashboard');
     } finally {
       setLoading(false);
     }

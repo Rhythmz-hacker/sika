@@ -353,7 +353,7 @@ export default function SignupPage() {
               <p className="text-sm opacity-80">
                 Payout account verified as <strong>{resolvedName}</strong>. Medaase for choosing Sika.
               </p>
-              <SikaButton onClick={() => router.push('/dashboard')} className="w-full">
+              <SikaButton onClick={() => router.replace('/dashboard')} className="w-full">
                 Go to Dashboard
               </SikaButton>
             </div>
