@@ -230,13 +230,21 @@ export class AuthService implements OnModuleInit {
     const codeHash = hashForLookup(input.code, this.config.hashPepper);
 
     return withTransaction(this.pool, async (client) => {
-      const res = await client.query(
-        `SELECT * FROM otp_challenges
-         WHERE destination = $1 AND purpose = $2 AND consumed_at IS NULL
-         ORDER BY created_at DESC
-         LIMIT 1`,
-        [normalized.value, input.purpose],
-      );
+      const res = challengePayload
+        ? await client.query(
+            `SELECT * FROM otp_challenges
+             WHERE user_id = $1 AND purpose = 'login' AND consumed_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [challengePayload.sub],
+          )
+        : await client.query(
+            `SELECT * FROM otp_challenges
+             WHERE destination = $1 AND purpose = $2 AND consumed_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [normalized.value, input.purpose],
+          );
 
       if (res.rowCount === 0) {
         throw new UnauthorizedException('Invalid or expired OTP');

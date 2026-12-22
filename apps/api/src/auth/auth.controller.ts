@@ -4,21 +4,40 @@ import {
   Get,
   HttpCode,
   Inject,
+  NotFoundException,
   Post,
+  Query,
   Req,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import type { Request } from 'express';
+import { normalizeGhanaPhone } from '@sika/shared';
+import { loadConfig } from '../config.js';
 import { AuthRateLimitGuard } from './auth-rate-limit.guard.js';
 import { AuthService } from './auth.service.js';
 import type { AuthenticatedUser, OtpChannel, OtpPurpose } from './auth.types.js';
 import { CurrentUser, JwtAuthGuard } from './jwt-auth.guard.js';
+import { OtpDispatcher } from './otp.dispatcher.js';
 
 @Controller('v1/auth')
 @UseGuards(AuthRateLimitGuard)
 export class AuthController {
-  constructor(@Inject(AuthService) private readonly authService: AuthService) {}
+  constructor(
+    @Inject(AuthService) private readonly authService: AuthService,
+    @Inject(OtpDispatcher) private readonly otpDispatcher: OtpDispatcher,
+  ) {}
+
+  @Get('test-otp')
+  getTestOtp(@Query('destination') destination: string) {
+    if (loadConfig().nodeEnv !== 'test') {
+      throw new NotFoundException();
+    }
+    const norm = destination.includes('@')
+      ? destination.trim().toLowerCase()
+      : normalizeGhanaPhone(destination);
+    return { code: this.otpDispatcher.getLastCode(norm, 'login') ?? null };
+  }
 
   @Post('register')
   register(

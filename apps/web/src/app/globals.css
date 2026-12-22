@@ -1,0 +1,25 @@
+@import "tailwindcss";
+
+:root {
+  --sika-green: #0F3D2E;
+  --sika-gold: #E2A72E;
+  --sika-terracotta: #B4442B;
+  --sika-indigo: #23305C;
+  --sika-sand: #F3EBDD;
+  --sika-ink: #14201B;
+}
+
+body {
+  background-color: var(--sika-sand);
+  color: var(--sika-ink);
+  font-family: var(--font-inter), system-ui, sans-serif;
+}
+
+h1, h2, h3, h4 {
+  font-family: var(--font-bricolage), system-ui, sans-serif;
+}
+
+.font-accent {
+  font-family: var(--font-fraunces), Georgia, serif;
+  font-style: italic;
+}
