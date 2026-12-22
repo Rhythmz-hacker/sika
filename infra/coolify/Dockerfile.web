@@ -14,12 +14,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 make g+
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/shared/package.json ./packages/shared/
+COPY packages/providers/package.json ./packages/providers/
 COPY packages/ui/package.json ./packages/ui/
 COPY apps/web/package.json ./apps/web/
 
 RUN pnpm install --frozen-lockfile
 
 COPY packages/shared ./packages/shared
+COPY packages/providers ./packages/providers
 COPY packages/ui ./packages/ui
 COPY apps/web ./apps/web
 
@@ -27,6 +29,7 @@ ARG NEXT_PUBLIC_API_URL=https://api-sika.4.245.16.85.sslip.io
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 
 RUN pnpm --filter @sika/shared build \
+ && pnpm --filter @sika/providers build \
  && pnpm --filter @sika/ui build \
  && pnpm --filter @sika/web build \
  && pnpm --filter @sika/web --prod deploy /app/deploy
