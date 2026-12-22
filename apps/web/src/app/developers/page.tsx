@@ -1,15 +1,28 @@
+import type { Metadata } from 'next';
 import Link from 'next/link';
+import { SANDBOX_TEST_NUMBERS } from '@sika/providers';
 import { AdinkraDiamond, KenteStripe, SikaCard } from '@sika/ui';
+import openapiSpec from '@/lib/openapi.json';
 
-const TEST_WALLETS = [
-  { input: '0244123456', rail: 'MTN MoMo', holder: 'AMA SERWAA MENSAH', outcome: 'Pending → Succeeded callback' },
-  { input: '0200000000 (*0000)', rail: 'Telecel Cash', holder: 'KOJO BOATENG', outcome: 'Synchronous decline' },
-  { input: '0244001111 (*1111)', rail: 'MTN MoMo', holder: 'ABENA OSEI', outcome: 'Insufficient funds' },
-  { input: '0277002222 (*2222)', rail: 'AT Money', holder: 'KWAME APPIAH', outcome: 'PIN prompt timeout (expires)' },
-  { input: 'tok_visa_4242', rail: 'Card (Visa)', holder: 'CARDHOLDER TEST', outcome: 'Approved via acquirer token' },
-];
+export const metadata: Metadata = {
+  title: 'Developer Portal & API Reference',
+  description:
+    'OpenAPI reference, sandbox test wallets generated from Sika provider constants, and HMAC-SHA256 webhook verification.',
+};
+
+type PathMethods = Record<
+  string,
+  {
+    summary?: string;
+    description?: string;
+    parameters?: Array<{ name: string; in: string; required?: boolean }>;
+    responses?: Record<string, { description?: string }>;
+  }
+>;
 
 export default function DeveloperPortalPage() {
+  const paths = Object.entries(openapiSpec.paths as Record<string, PathMethods>);
+
   return (
     <div className="min-h-screen flex flex-col" style={{ backgroundColor: '#F3EBDD', color: '#14201B' }}>
       <KenteStripe />
@@ -43,7 +56,7 @@ export default function DeveloperPortalPage() {
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8 space-y-10">
         <section className="max-w-3xl space-y-3">
           <p className="text-xs font-bold uppercase tracking-widest" style={{ color: '#9E3822' }}>
-            Developer Portal
+            Developer Portal · OpenAPI {openapiSpec.openapi}
           </p>
           <h1 className="text-3xl sm:text-5xl font-bold">
             Build Ghana payments in <span className="font-accent italic" style={{ color: '#0F3D2E' }}>pesewas</span>, never floats.
@@ -107,7 +120,7 @@ const valid = timingSafeEqual(
           <SikaCard className="space-y-4">
             <h2 className="text-xl font-bold">Sandbox Test Wallets &amp; Cards</h2>
             <p className="text-sm opacity-85">
-              Use these deterministic inputs with any <code className="font-mono">sk_test_</code> key in sandbox mode:
+              Generated directly from <code className="font-mono">@sika/providers</code> (<code className="font-mono">SANDBOX_TEST_NUMBERS</code>):
             </p>
             <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Sandbox test wallets table">
               <table className="w-full text-left text-sm border-collapse">
@@ -120,16 +133,50 @@ const valid = timingSafeEqual(
                   </tr>
                 </thead>
                 <tbody>
-                  {TEST_WALLETS.map((w) => (
+                  {SANDBOX_TEST_NUMBERS.map((w) => (
                     <tr key={w.input} className="border-b last:border-b-0" style={{ borderColor: '#DDD2BE' }}>
                       <td className="py-2.5 pr-4 font-mono text-xs font-semibold">{w.input}</td>
                       <td className="py-2.5 pr-4">{w.rail}</td>
-                      <td className="py-2.5 pr-4">{w.holder}</td>
+                      <td className="py-2.5 pr-4">{w.resolvedName}</td>
                       <td className="py-2.5">{w.outcome}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+            </div>
+          </SikaCard>
+        </section>
+
+        <section aria-label="OpenAPI Reference">
+          <SikaCard className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-xl font-bold">API Reference ({openapiSpec.info.title} v{openapiSpec.info.version})</h2>
+              <span className="text-xs font-mono px-2.5 py-1 rounded-full" style={{ backgroundColor: '#23305C', color: '#F3EBDD' }}>
+                OpenAPI {openapiSpec.openapi}
+              </span>
+            </div>
+            <div className="space-y-3">
+              {paths.map(([pathStr, methods]) =>
+                Object.entries(methods).map(([method, op]) => (
+                  <div
+                    key={`${method}-${pathStr}`}
+                    className="p-4 rounded-xl border bg-white space-y-1.5"
+                    style={{ borderColor: '#DDD2BE' }}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className="text-xs font-bold uppercase px-2 py-0.5 rounded"
+                        style={{ backgroundColor: '#0F3D2E', color: '#F3EBDD' }}
+                      >
+                        {method}
+                      </span>
+                      <code className="font-mono text-sm font-bold">{pathStr}</code>
+                    </div>
+                    <p className="text-sm font-semibold">{op.summary}</p>
+                    {op.description && <p className="text-xs opacity-80">{op.description}</p>}
+                  </div>
+                )),
+              )}
             </div>
           </SikaCard>
         </section>

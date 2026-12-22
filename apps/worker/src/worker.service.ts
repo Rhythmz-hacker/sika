@@ -16,6 +16,11 @@ const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
 const MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024;
 const WEBHOOK_TIMEOUT_MS = 10_000;
 
+export const DAILY_POOL_CHECK_SCHEDULE = {
+  pattern: '0 6 * * *',
+  tz: 'Africa/Accra',
+} as const;
+
 export type WebhookTransport = (
   target: ValidatedWebhookTarget,
   body: string,
@@ -459,5 +464,150 @@ export class WorkerService {
       idempotencyKeys: idemRes.rowCount ?? 0,
       otpChallenges: otpRes.rowCount ?? 0,
     };
+  }
+
+  /**
+   * 6. Automatically release held settlement batches after NEW_MERCHANT_HOLD_DAYS (default 1 day).
+   */
+  async releaseExpiredSettlementHolds(
+    holdDays = Number(process.env.NEW_MERCHANT_HOLD_DAYS ?? 1),
+  ): Promise<number> {
+    const heldRes = await this.appPool.query(
+      `SELECT id
+       FROM sika.settlement_batches
+       WHERE status = 'held'
+         AND created_at <= now() - make_interval(days => $1)
+       ORDER BY created_at ASC
+       LIMIT 100`,
+      [holdDays],
+    );
+
+    let released = 0;
+    for (const row of heldRes.rows) {
+      const batchId = row.id as string;
+      const didRelease = await withTransaction(this.appPool, async (client) => {
+        const bRes = await client.query(
+          `SELECT * FROM sika.settlement_batches WHERE id = $1 FOR UPDATE SKIP LOCKED`,
+          [batchId],
+        );
+        if (bRes.rowCount === 0) return false;
+        const batch = bRes.rows[0]!;
+        if (batch.status !== 'held') return false;
+
+        const orgId = batch.organization_id as string;
+        const currency = batch.currency as CurrencyCode;
+        const netMinor = toMinorUnits(batch.net_minor as string);
+
+        const payRes = await client.query(
+          `SELECT COALESCE(bool_or(livemode), true) AS livemode
+           FROM sika.payments WHERE settled_in_batch_id = $1`,
+          [batchId],
+        );
+        const livemode = Boolean(payRes.rows[0]?.livemode ?? true);
+
+        const pendingAcct = await this.ledger.ensureAccount(client, {
+          ownerType: 'organization',
+          ownerId: orgId,
+          purpose: 'pending',
+          currency,
+          livemode,
+          normalBalance: 'credit',
+          allowNegative: false,
+          name: `Org ${orgId} (${livemode ? 'live' : 'test'} pending)`,
+        });
+        const availableAcct = await this.ledger.ensureAccount(client, {
+          ownerType: 'organization',
+          ownerId: orgId,
+          purpose: 'available',
+          currency,
+          livemode,
+          normalBalance: 'credit',
+          allowNegative: false,
+          name: `Org ${orgId} (${livemode ? 'live' : 'test'} available)`,
+        });
+
+        await client.query(
+          `UPDATE sika.settlement_batches SET status = 'paid', hold_reason = NULL WHERE id = $1`,
+          [batchId],
+        );
+
+        if (netMinor > 0n) {
+          await this.ledger.postJournal(client, {
+            type: 'settlement',
+            description: `Auto-release held settlement batch ${batchId}`,
+            currency,
+            livemode,
+            sourceType: 'settlement_batch',
+            sourceId: batchId,
+            idempotencyKey: `settlement:${batchId}:release`,
+            lines: [
+              { accountId: pendingAcct.id, direction: 'debit', amountMinor: netMinor },
+              { accountId: availableAcct.id, direction: 'credit', amountMinor: netMinor },
+            ],
+          });
+        }
+        return true;
+      });
+      if (didRelease) released += 1;
+    }
+
+    return released;
+  }
+
+  /**
+   * 7. Daily pool check (06:00 Africa/Accra): write pool_balance_snapshots and alert ops if discrepancy != 0.
+   */
+  async runDailyPoolCheck(bankBalanceOverrideMinor?: bigint): Promise<{
+    snapshotId: string;
+    differenceMinor: string;
+  }> {
+    return withTransaction(this.appPool, async (client) => {
+      const liabRes = await client.query(
+        `SELECT COALESCE(SUM(lb.balance_minor), 0)::bigint AS total_liabilities
+         FROM sika.ledger_accounts la
+         JOIN sika.ledger_balances lb ON lb.account_id = la.id
+         WHERE la.currency = 'GHS'
+           AND la.livemode = true
+           AND la.owner_type IN ('organization', 'wallet')
+           AND la.purpose IN ('available', 'pending', 'reserve', 'payout_clearing')`,
+      );
+      const liabilitiesMinor = toMinorUnits(liabRes.rows[0]!.total_liabilities as string);
+
+      const poolRes = await client.query(
+        `SELECT COALESCE(SUM(lb.balance_minor), 0)::bigint AS pool_bal
+         FROM sika.ledger_accounts la
+         JOIN sika.ledger_balances lb ON lb.account_id = la.id
+         WHERE la.currency = 'GHS'
+           AND la.livemode = true
+           AND la.owner_type = 'platform'
+           AND la.purpose = 'pool'`,
+      );
+      const bankMinor =
+        bankBalanceOverrideMinor ?? toMinorUnits(poolRes.rows[0]!.pool_bal as string);
+
+      const snapRes = await client.query(
+        `INSERT INTO sika.pool_balance_snapshots
+           (currency, bank_balance_minor, in_transit_minor, ledger_liabilities_minor)
+         VALUES ('GHS', $1, 0, $2)
+         RETURNING id, difference_minor`,
+        [bankMinor.toString(), liabilitiesMinor.toString()],
+      );
+      const snap = snapRes.rows[0]!;
+      const diff = BigInt(snap.difference_minor as string);
+
+      if (diff !== 0n) {
+        await client.query(
+          `INSERT INTO sika.notifications
+             (channel, destination, template, variables, status, sent_at)
+           VALUES ('email', 'ops-alerts@sika.gh', 'pool_discrepancy_alert', $1::jsonb, 'sent', now())`,
+          [JSON.stringify({ snapshotId: snap.id, currency: 'GHS', differenceMinor: diff.toString() })],
+        );
+      }
+
+      return {
+        snapshotId: snap.id as string,
+        differenceMinor: diff.toString(),
+      };
+    });
   }
 }

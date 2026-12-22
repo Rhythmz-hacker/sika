@@ -100,6 +100,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@sika/providers':
+        specifier: workspace:*
+        version: link:../../packages/providers
       '@sika/shared':
         specifier: workspace:*
         version: link:../../packages/shared

@@ -10,6 +10,74 @@ import type {
   PaymentProviderAdapter,
 } from './adapter.interface.js';
 
+export const SANDBOX_DECLINE_SUFFIX = '0000';
+export const SANDBOX_INSUFFICIENT_FUNDS_SUFFIX = '1111';
+export const SANDBOX_TIMEOUT_SUFFIX = '9999';
+
+export interface SandboxTestNumber {
+  input: string;
+  suffix: string | null;
+  rail: string;
+  railCode: RailCode;
+  resolvedName: string;
+  outcome: string;
+  expectedInitialStatus: 'pending' | 'failed';
+  expectedCode: string;
+}
+
+export const SANDBOX_TEST_NUMBERS: readonly SandboxTestNumber[] = [
+  {
+    input: '0244123456',
+    suffix: null,
+    rail: 'MTN MoMo',
+    railCode: 'mtn_momo',
+    resolvedName: 'AMA SERWAA MENSAH',
+    outcome: 'Pending -> Succeeded callback',
+    expectedInitialStatus: 'pending',
+    expectedCode: 'PENDING_APPROVAL',
+  },
+  {
+    input: `020000${SANDBOX_DECLINE_SUFFIX} (*${SANDBOX_DECLINE_SUFFIX})`,
+    suffix: SANDBOX_DECLINE_SUFFIX,
+    rail: 'Telecel Cash',
+    railCode: 'telecel_cash',
+    resolvedName: 'AMA SERWAA MENSAH',
+    outcome: 'Synchronous decline',
+    expectedInitialStatus: 'failed',
+    expectedCode: 'DECLINED',
+  },
+  {
+    input: `024400${SANDBOX_INSUFFICIENT_FUNDS_SUFFIX} (*${SANDBOX_INSUFFICIENT_FUNDS_SUFFIX})`,
+    suffix: SANDBOX_INSUFFICIENT_FUNDS_SUFFIX,
+    rail: 'MTN MoMo',
+    railCode: 'mtn_momo',
+    resolvedName: 'KWAME BOATENG',
+    outcome: 'Insufficient funds',
+    expectedInitialStatus: 'failed',
+    expectedCode: 'INSUFFICIENT_FUNDS',
+  },
+  {
+    input: `027700${SANDBOX_TIMEOUT_SUFFIX} (*${SANDBOX_TIMEOUT_SUFFIX})`,
+    suffix: SANDBOX_TIMEOUT_SUFFIX,
+    rail: 'AT Money',
+    railCode: 'at_money',
+    resolvedName: 'AKOSUA AGYEMAN',
+    outcome: 'PIN prompt timeout (expires)',
+    expectedInitialStatus: 'pending',
+    expectedCode: 'PENDING_APPROVAL',
+  },
+  {
+    input: 'tok_visa_4242',
+    suffix: null,
+    rail: 'Card (Visa)',
+    railCode: 'card_visa',
+    resolvedName: 'CARDHOLDER VERIFIED',
+    outcome: 'Approved via acquirer token',
+    expectedInitialStatus: 'pending',
+    expectedCode: 'PENDING_APPROVAL',
+  },
+];
+
 const SANDBOX_NAMES = [
   'AMA SERWAA MENSAH',
   'KWAME BOATENG',
@@ -40,7 +108,7 @@ export class SandboxAggregatorAdapter implements PaymentProviderAdapter {
     const providerReference = `SBX-${randomBytes(6).toString('hex').toUpperCase()}`;
     const phone = input.payerPhoneE164 ?? '';
 
-    if (phone.endsWith('0000')) {
+    if (phone.endsWith(SANDBOX_DECLINE_SUFFIX)) {
       return {
         providerReference,
         status: 'failed',
@@ -51,7 +119,7 @@ export class SandboxAggregatorAdapter implements PaymentProviderAdapter {
       };
     }
 
-    if (phone.endsWith('1111')) {
+    if (phone.endsWith(SANDBOX_INSUFFICIENT_FUNDS_SUFFIX)) {
       return {
         providerReference,
         status: 'failed',

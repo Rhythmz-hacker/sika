@@ -23,3 +23,74 @@ h1, h2, h3, h4 {
   font-family: var(--font-fraunces), Georgia, serif;
   font-style: italic;
 }
+
+@keyframes sika-draw-underline {
+  from {
+    stroke-dashoffset: 240;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes sika-float {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes sika-marquee {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+@keyframes sika-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.sika-drawn-underline {
+  stroke-dasharray: 240;
+  stroke-dashoffset: 0;
+  animation: sika-draw-underline 1.2s ease-out 1;
+}
+
+.sika-float {
+  animation: sika-float 4s ease-in-out infinite;
+}
+
+.sika-float-delay {
+  animation: sika-float 4.5s ease-in-out 1.2s infinite;
+}
+
+.sika-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: sika-marquee 24s linear infinite;
+}
+
+.sika-spin-adinkra {
+  animation: sika-spin 24s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sika-drawn-underline,
+  .sika-float,
+  .sika-float-delay,
+  .sika-marquee-track,
+  .sika-spin-adinkra {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -2,16 +2,17 @@ import { Controller, Get, Inject, ServiceUnavailableException } from '@nestjs/co
 import type pg from 'pg';
 import { Redis } from 'ioredis';
 import { PG_POOL } from './database/database.module.js';
+import { SIKA_OPENAPI_SPEC } from './openapi.js';
 import { REDIS_CLIENT } from './redis/redis.module.js';
 
-@Controller('health')
+@Controller()
 export class HealthController {
   constructor(
     @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
-  @Get()
+  @Get('health')
   async check() {
     let dbUp = false;
     let redisUp = false;
@@ -39,5 +40,10 @@ export class HealthController {
     }
 
     return { status: 'ok', db: 'up', redis: 'up' };
+  }
+
+  @Get('v1/openapi.json')
+  getOpenApi() {
+    return SIKA_OPENAPI_SPEC;
   }
 }

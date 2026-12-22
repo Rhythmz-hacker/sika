@@ -21,9 +21,24 @@ const inter = Inter({
   display: 'swap',
 });
 
+const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? 'https://sika.gh';
+
 export const metadata: Metadata = {
-  title: 'Sika — Payment Aggregation for Ghana',
-  description: 'Accept MTN MoMo, Telecel Cash, AT Money, and cards across Ghana.',
+  metadataBase: new URL(siteUrl),
+  title: {
+    default: 'Sika — Get Paid the Way Ghana Pays',
+    template: '%s | Sika Ghana',
+  },
+  description:
+    'Accept MTN MoMo, Telecel Cash, AT Money, and Visa/Mastercard across Ghana with instant name lookup and a balanced double-entry ledger.',
+  openGraph: {
+    title: 'Sika — Get Paid the Way Ghana Pays',
+    description:
+      'Mobile Money first payment aggregation for Ghana. Instant sandbox keys, verified payouts, and balanced double-entry accounting.',
+    type: 'website',
+    locale: 'en_GH',
+    siteName: 'Sika',
+  },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

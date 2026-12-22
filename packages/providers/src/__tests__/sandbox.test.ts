@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SandboxAggregatorAdapter } from '../index.js';
+import { SANDBOX_TEST_NUMBERS, SandboxAggregatorAdapter } from '../index.js';
 
 describe('SandboxAggregatorAdapter', () => {
   const adapter = new SandboxAggregatorAdapter();
@@ -46,5 +46,23 @@ describe('SandboxAggregatorAdapter', () => {
     expect(
       adapter.verifyCallbackSignature({ 'x-sika-sandbox-signature': '0'.repeat(64) }, raw, secret),
     ).toBe(false);
+  });
+
+  it('SANDBOX_TEST_NUMBERS constants match SandboxAggregatorAdapter outcomes', async () => {
+    for (const entry of SANDBOX_TEST_NUMBERS) {
+      const phone = entry.input.startsWith('tok_')
+        ? undefined
+        : `+233${entry.input.split(' ')[0]!.slice(1)}`;
+      const res = await adapter.initiateCollection({
+        paymentReference: 'SK-DOC-TEST',
+        amountMinor: 1000n,
+        currency: 'GHS',
+        rail: entry.railCode,
+        payerPhoneE164: phone,
+        cardToken: entry.input.startsWith('tok_') ? entry.input : undefined,
+      });
+      expect(res.status).toBe(entry.expectedInitialStatus);
+      expect(res.providerStatusCode).toBe(entry.expectedCode);
+    }
   });
 });

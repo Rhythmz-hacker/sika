@@ -545,9 +545,10 @@ export class OpsService {
       if (orgRes.rowCount === 0) {
         throw new NotFoundException('Organization not found');
       }
+      const holdDays = Number(process.env.NEW_MERCHANT_HOLD_DAYS ?? 1);
       const wentLiveAt = orgRes.rows[0]!.went_live_at as Date | null;
       const isNewMerchant =
-        !wentLiveAt || wentLiveAt.getTime() > Date.now() - 14 * 24 * 60 * 60 * 1000;
+        !wentLiveAt || wentLiveAt.getTime() > Date.now() - holdDays * 24 * 60 * 60 * 1000;
 
       // Only select payments not yet assigned to a settlement batch (idempotent: running twice never settles twice)
       const unsettled = await client.query(
@@ -601,7 +602,7 @@ export class OpsService {
       });
 
       const batchStatus = isNewMerchant ? 'held' : 'paid';
-      const holdReason = isNewMerchant ? 'New merchant 14-day reserve hold' : null;
+      const holdReason = isNewMerchant ? `New merchant ${holdDays}-day reserve hold` : null;
 
       const batchRes = await client.query(
         `INSERT INTO sika.settlement_batches

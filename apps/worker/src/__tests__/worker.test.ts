@@ -2,9 +2,9 @@ import { createServer, type Server } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createPool } from '@sika/ledger';
+import { createPool, LedgerService, withTransaction } from '@sika/ledger';
 import { encryptField, verifyHmacSha256 } from '@sika/shared';
-import { WorkerService, type WebhookTransport } from '../worker.service.js';
+import { DAILY_POOL_CHECK_SCHEDULE, WorkerService, type WebhookTransport } from '../worker.service.js';
 
 const APP_DB_URL =
   process.env.DATABASE_URL ?? 'postgresql://sika_app:sika_app_dev_password@localhost:5432/sika';
@@ -297,5 +297,108 @@ describe('WorkerService (Phase 6 integration)', () => {
     const res2 = await worker.cleanupExpiredRecords();
     expect(res2.idempotencyKeys).toBe(0);
     expect(res2.otpChallenges).toBe(0);
+  });
+
+  it('new-merchant hold is configurable (default 1 day) and releases automatically', async () => {
+    const orgId = randomUUID();
+    await appPool.query(
+      `INSERT INTO sika.organizations (id, public_id, type, display_name)
+       VALUES ($1, $2, 'merchant', 'Hold Release Org')`,
+      [orgId, `MID-${Math.floor(100000 + Math.random() * 899999)}`],
+    );
+
+    const ledger = new LedgerService();
+    const { pendingId, availableId } = await withTransaction(appPool, async (client) => {
+      const p = await ledger.ensureAccount(client, {
+        ownerType: 'organization',
+        ownerId: orgId,
+        purpose: 'pending',
+        currency: 'GHS',
+        livemode: true,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: 'Hold Org pending',
+      });
+      const a = await ledger.ensureAccount(client, {
+        ownerType: 'organization',
+        ownerId: orgId,
+        purpose: 'available',
+        currency: 'GHS',
+        livemode: true,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: 'Hold Org available',
+      });
+      const clr = await ledger.ensureAccount(client, {
+        ownerType: 'provider',
+        ownerId: null,
+        purpose: 'provider_clearing',
+        currency: 'GHS',
+        livemode: true,
+        normalBalance: 'debit',
+        allowNegative: true,
+        name: 'Hold Org clearing',
+      });
+      await ledger.postJournal(client, {
+        type: 'payment_capture',
+        description: 'Seed pending for auto-release',
+        currency: 'GHS',
+        livemode: true,
+        sourceType: 'payment',
+        sourceId: randomUUID(),
+        idempotencyKey: `seed-hold:${orgId}`,
+        lines: [
+          { accountId: clr.id, direction: 'debit', amountMinor: 8500n },
+          { accountId: p.id, direction: 'credit', amountMinor: 8500n },
+        ],
+      });
+      return { pendingId: p.id, availableId: a.id };
+    });
+
+    const batchRes = await appPool.query(
+      `INSERT INTO sika.settlement_batches
+         (organization_id, currency, period_start, period_end, gross_minor, fees_minor, net_minor, status, hold_reason, created_at)
+       VALUES ($1, 'GHS', now() - interval '2 days', now() - interval '1 day', 8500, 0, 8500, 'held', 'New merchant 1-day reserve hold', now() - interval '25 hours')
+       RETURNING id`,
+      [orgId],
+    );
+    const batchId = batchRes.rows[0]!.id as string;
+
+    const releasedCount = await worker.releaseExpiredSettlementHolds();
+    expect(releasedCount).toBeGreaterThanOrEqual(1);
+
+    const bAfter = await appPool.query(
+      `SELECT status, hold_reason FROM sika.settlement_batches WHERE id = $1`,
+      [batchId],
+    );
+    expect(bAfter.rows[0]!.status).toBe('paid');
+    expect(bAfter.rows[0]!.hold_reason).toBeNull();
+
+    const availBal = await appPool.query(
+      `SELECT balance_minor FROM sika.ledger_balances WHERE account_id = $1`,
+      [availableId],
+    );
+    const pendBal = await appPool.query(
+      `SELECT balance_minor FROM sika.ledger_balances WHERE account_id = $1`,
+      [pendingId],
+    );
+    expect(availBal.rows[0]!.balance_minor).toBe('8500');
+    expect(pendBal.rows[0]!.balance_minor).toBe('0');
+  });
+
+  it('pool check scheduled daily at 06:00 Africa/Accra in the worker writes pool_balance_snapshots', async () => {
+    expect(DAILY_POOL_CHECK_SCHEDULE).toEqual({
+      pattern: '0 6 * * *',
+      tz: 'Africa/Accra',
+    });
+
+    const snap = await worker.runDailyPoolCheck(123n);
+    expect(snap.snapshotId).toBeTruthy();
+
+    const row = await appPool.query(
+      `SELECT bank_balance_minor, difference_minor FROM sika.pool_balance_snapshots WHERE id = $1`,
+      [snap.snapshotId],
+    );
+    expect(row.rows[0]!.bank_balance_minor).toBe('123');
   });
 });

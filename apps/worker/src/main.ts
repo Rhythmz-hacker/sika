@@ -2,7 +2,7 @@ import { Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { createPool } from '@sika/ledger';
 import pg from 'pg';
-import { WorkerService } from './worker.service.js';
+import { DAILY_POOL_CHECK_SCHEDULE, WorkerService } from './worker.service.js';
 
 const QUEUE_NAME = 'sika-jobs';
 
@@ -27,6 +27,16 @@ async function bootstrap() {
   await queue.upsertJobScheduler('expire-payments', { every: 60_000 }, { name: 'expire-payments' });
   await queue.upsertJobScheduler('deliver-webhooks', { every: 15_000 }, { name: 'deliver-webhooks' });
   await queue.upsertJobScheduler('cleanup-expired', { every: 3_600_000 }, { name: 'cleanup-expired' });
+  await queue.upsertJobScheduler(
+    'release-settlement-holds',
+    { every: 300_000 },
+    { name: 'release-settlement-holds' },
+  );
+  await queue.upsertJobScheduler(
+    'daily-pool-check',
+    DAILY_POOL_CHECK_SCHEDULE,
+    { name: 'daily-pool-check' },
+  );
   if (migrationPool) {
     await queue.upsertJobScheduler(
       'monthly-partitions',
@@ -47,6 +57,10 @@ async function bootstrap() {
           return service.deliverDueWebhooks();
         case 'cleanup-expired':
           return service.cleanupExpiredRecords();
+        case 'release-settlement-holds':
+          return service.releaseExpiredSettlementHolds();
+        case 'daily-pool-check':
+          return service.runDailyPoolCheck();
         case 'monthly-partitions':
           return service.ensureMonthlyPartitions();
         default:
