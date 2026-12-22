@@ -1,10 +1,22 @@
-import { Body, Controller, Get, HttpCode, Inject, Post, Req, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  Inject,
+  Post,
+  Req,
+  UnauthorizedException,
+  UseGuards,
+} from '@nestjs/common';
 import type { Request } from 'express';
+import { AuthRateLimitGuard } from './auth-rate-limit.guard.js';
 import { AuthService } from './auth.service.js';
 import type { AuthenticatedUser, OtpChannel, OtpPurpose } from './auth.types.js';
 import { CurrentUser, JwtAuthGuard } from './jwt-auth.guard.js';
 
 @Controller('v1/auth')
+@UseGuards(AuthRateLimitGuard)
 export class AuthController {
   constructor(@Inject(AuthService) private readonly authService: AuthService) {}
 
@@ -94,5 +106,16 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   async setWalletPin(@CurrentUser() user: AuthenticatedUser, @Body() body: { pin: string }) {
     await this.authService.setWalletPin(user.userId, body.pin);
+  }
+
+  @Post('wallet-pin/verify')
+  @HttpCode(200)
+  @UseGuards(JwtAuthGuard)
+  async verifyWalletPin(@CurrentUser() user: AuthenticatedUser, @Body() body: { pin: string }) {
+    const valid = await this.authService.verifyWalletPin(user.userId, body.pin);
+    if (!valid) {
+      throw new UnauthorizedException('Invalid wallet PIN');
+    }
+    return { verified: true };
   }
 }

@@ -5,6 +5,7 @@ import {
   HttpStatus,
   Inject,
   Injectable,
+  type OnModuleInit,
   UnauthorizedException,
 } from '@nestjs/common';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
@@ -27,7 +28,9 @@ const OTP_MAX_ATTEMPTS = 5;
 const OTP_RATE_LIMIT_MAX = 3;
 const OTP_RATE_LIMIT_WINDOW_SECONDS = 15 * 60; // 15 minutes
 const LOGIN_MAX_FAILED_ATTEMPTS = 5;
-const LOGIN_LOCKOUT_SECONDS = 15 * 60; // 15 minutes
+const LOGIN_LOCKOUT_MINUTES = 15;
+const PIN_MAX_FAILED_ATTEMPTS = 3;
+const PIN_LOCKOUT_MINUTES = 30;
 
 function hashRefreshToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
@@ -42,14 +45,21 @@ function normalizeDestination(raw: string): { kind: 'phone' | 'email'; value: st
 }
 
 @Injectable()
-export class AuthService {
+export class AuthService implements OnModuleInit {
   private readonly config = loadConfig();
+  private dummyPasswordHash = '';
 
   constructor(
     @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
     @Inject(OtpDispatcher) private readonly otpDispatcher: OtpDispatcher,
   ) {}
+
+  async onModuleInit(): Promise<void> {
+    this.dummyPasswordHash = await argon2.hash('sika-dummy-constant-time-password', {
+      type: argon2.argon2id,
+    });
+  }
 
   async register(input: {
     fullName: string;
@@ -59,7 +69,10 @@ export class AuthService {
     deviceFingerprint?: string;
     ip?: string;
     userAgent?: string;
-  }): Promise<{ user: { id: string; fullName: string; phoneE164: string | null; email: string | null }; tokens: TokenPair }> {
+  }): Promise<{
+    user: { id: string; fullName: string; phoneE164: string | null; email: string | null };
+    tokens: TokenPair;
+  }> {
     if (!input.fullName?.trim()) {
       throw new BadRequestException('fullName is required');
     }
@@ -86,6 +99,7 @@ export class AuthService {
           userId: user.id as string,
           platformRole: user.platform_role as string,
           deviceFingerprint: input.deviceFingerprint,
+          trustDevice: true,
           ip: input.ip,
           userAgent: input.userAgent,
         });
@@ -153,7 +167,6 @@ export class AuthService {
         [userId, normalized.value, input.purpose, channel, codeHash, OTP_TTL_SECONDS],
       );
 
-      // Only dispatch if user exists (or signup), but always return identical response
       if (userId !== null || input.purpose === 'signup') {
         await this.otpDispatcher.send({
           destination: normalized.value,
@@ -257,6 +270,7 @@ export class AuthService {
           userId: user.id as string,
           platformRole: user.platform_role as string,
           deviceFingerprint: input.deviceFingerprint,
+          trustDevice: Boolean(input.deviceFingerprint),
           ip: input.ip,
           userAgent: input.userAgent,
         });
@@ -273,11 +287,23 @@ export class AuthService {
     deviceFingerprint?: string;
     ip?: string;
     userAgent?: string;
-  }): Promise<{ user: { id: string; fullName: string; phoneE164: string | null; email: string | null }; tokens: TokenPair }> {
+  }): Promise<
+    | {
+        requiresOtp: true;
+        channel: OtpChannel;
+        expiresInSeconds: number;
+      }
+    | {
+        requiresOtp: false;
+        user: { id: string; fullName: string; phoneE164: string | null; email: string | null };
+        tokens: TokenPair;
+      }
+  > {
     let normalized: { kind: 'phone' | 'email'; value: string };
     try {
       normalized = normalizeDestination(input.identifier);
     } catch {
+      await argon2.verify(this.dummyPasswordHash, input.password ?? '');
       throw new UnauthorizedException('Invalid credentials');
     }
 
@@ -289,6 +315,7 @@ export class AuthService {
     );
 
     if (userLookup.rowCount === 0) {
+      await argon2.verify(this.dummyPasswordHash, input.password ?? '');
       throw new UnauthorizedException('Invalid credentials');
     }
 
@@ -299,9 +326,7 @@ export class AuthService {
       throw new UnauthorizedException('Account is not active');
     }
 
-    const lockKey = `auth:lock:${userId}`;
-    const isLocked = await this.redis.get(lockKey);
-    if (isLocked) {
+    if (user.locked_until && new Date(user.locked_until as string).getTime() > Date.now()) {
       throw new HttpException(
         'Account temporarily locked due to too many failed login attempts. Try again in 15 minutes.',
         423,
@@ -309,19 +334,27 @@ export class AuthService {
     }
 
     const passwordHash = user.password_hash as string | null;
-    const passwordValid = passwordHash ? await argon2.verify(passwordHash, input.password) : false;
+    const passwordValid = passwordHash
+      ? await argon2.verify(passwordHash, input.password ?? '')
+      : await argon2.verify(this.dummyPasswordHash, input.password ?? '').then(() => false);
 
     if (!passwordValid) {
       const updated = await this.pool.query(
         `UPDATE sika.users
-         SET failed_login_count = failed_login_count + 1
+         SET failed_login_count = CASE
+               WHEN locked_until IS NOT NULL AND locked_until <= now() THEN 1
+               ELSE failed_login_count + 1
+             END,
+             locked_until = CASE
+               WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= now() THEN 1 ELSE failed_login_count + 1 END) >= $2
+               THEN now() + make_interval(mins => $3)
+               ELSE NULL
+             END
          WHERE id = $1
-         RETURNING failed_login_count`,
-        [userId],
+         RETURNING failed_login_count, locked_until`,
+        [userId, LOGIN_MAX_FAILED_ATTEMPTS, LOGIN_LOCKOUT_MINUTES],
       );
-      const failedCount = Number(updated.rows[0]!.failed_login_count);
-      if (failedCount >= LOGIN_MAX_FAILED_ATTEMPTS) {
-        await this.redis.set(lockKey, '1', 'EX', LOGIN_LOCKOUT_SECONDS);
+      if (updated.rows[0]!.locked_until !== null) {
         throw new HttpException(
           'Account temporarily locked due to too many failed login attempts. Try again in 15 minutes.',
           423,
@@ -330,23 +363,55 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
-    await this.redis.del(lockKey);
+    await this.pool.query(
+      `UPDATE sika.users SET failed_login_count = 0, locked_until = NULL, last_login_at = now() WHERE id = $1`,
+      [userId],
+    );
 
-    const tokens = await withTransaction(this.pool, async (client) => {
-      await client.query(
-        `UPDATE users SET failed_login_count = 0, last_login_at = now() WHERE id = $1`,
-        [userId],
+    let deviceTrusted = false;
+    if (input.deviceFingerprint) {
+      const fpHash = hashForLookup(input.deviceFingerprint, this.config.hashPepper);
+      const devRes = await this.pool.query(
+        `SELECT id, trusted FROM sika.devices WHERE user_id = $1 AND fingerprint_hash = $2`,
+        [userId, fpHash],
       );
-      return this.issueSessionTokens(client, {
+      if (devRes.rowCount && devRes.rowCount > 0 && devRes.rows[0]!.trusted === true) {
+        deviceTrusted = true;
+      } else {
+        await this.pool.query(
+          `INSERT INTO sika.devices (user_id, fingerprint_hash, trusted, last_ip)
+           VALUES ($1, $2, false, $3::inet)
+           ON CONFLICT (user_id, fingerprint_hash)
+           DO UPDATE SET last_seen_at = now(), last_ip = COALESCE(EXCLUDED.last_ip, devices.last_ip)`,
+          [userId, fpHash, input.ip ?? null],
+        );
+      }
+    }
+
+    if (!deviceTrusted) {
+      const destination = (user.phone_e164 as string | null) ?? (user.email as string);
+      const channel: OtpChannel = user.phone_e164 ? 'sms' : 'email';
+      await this.requestOtp({ destination, purpose: 'login', channel });
+      return {
+        requiresOtp: true,
+        channel,
+        expiresInSeconds: OTP_TTL_SECONDS,
+      };
+    }
+
+    const tokens = await withTransaction(this.pool, async (client) =>
+      this.issueSessionTokens(client, {
         userId,
         platformRole: user.platform_role as string,
         deviceFingerprint: input.deviceFingerprint,
+        trustDevice: true,
         ip: input.ip,
         userAgent: input.userAgent,
-      });
-    });
+      }),
+    );
 
     return {
+      requiresOtp: false,
       user: {
         id: userId,
         fullName: user.full_name as string,
@@ -382,7 +447,6 @@ export class AuthService {
     const session = lookup.rows[0]!;
     const userId = session.user_id as string;
 
-    // Token theft detection: a previously rotated/revoked refresh token was replayed!
     if (session.revoked_at !== null) {
       await this.pool.query(
         `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
@@ -403,7 +467,6 @@ export class AuthService {
     }
 
     return withTransaction(this.pool, async (client) => {
-      // Atomic rotation check
       const rotated = await client.query(
         `UPDATE sessions SET revoked_at = now()
          WHERE id = $1 AND revoked_at IS NULL
@@ -438,20 +501,62 @@ export class AuthService {
       throw new BadRequestException('Wallet PIN must be 4 to 6 digits');
     }
     const pinHash = await argon2.hash(pin, { type: argon2.argon2id });
-    await this.pool.query(`UPDATE sika.users SET wallet_pin_hash = $1 WHERE id = $2`, [
-      pinHash,
-      userId,
-    ]);
+    await this.pool.query(
+      `UPDATE sika.users
+       SET wallet_pin_hash = $1, failed_pin_count = 0, pin_locked_until = NULL
+       WHERE id = $2`,
+      [pinHash, userId],
+    );
   }
 
   async verifyWalletPin(userId: string, pin: string): Promise<boolean> {
-    const res = await this.pool.query(`SELECT wallet_pin_hash FROM sika.users WHERE id = $1`, [
-      userId,
-    ]);
+    const res = await this.pool.query(
+      `SELECT wallet_pin_hash, failed_pin_count, pin_locked_until FROM sika.users WHERE id = $1`,
+      [userId],
+    );
     if (res.rowCount === 0 || !res.rows[0]!.wallet_pin_hash) {
       return false;
     }
-    return argon2.verify(res.rows[0]!.wallet_pin_hash as string, pin);
+
+    const row = res.rows[0]!;
+    if (row.pin_locked_until && new Date(row.pin_locked_until as string).getTime() > Date.now()) {
+      throw new HttpException(
+        'Wallet PIN temporarily locked due to too many failed attempts. Try again in 30 minutes.',
+        423,
+      );
+    }
+
+    const ok = await argon2.verify(row.wallet_pin_hash as string, pin);
+    if (!ok) {
+      const updated = await this.pool.query(
+        `UPDATE sika.users
+         SET failed_pin_count = CASE
+               WHEN pin_locked_until IS NOT NULL AND pin_locked_until <= now() THEN 1
+               ELSE failed_pin_count + 1
+             END,
+             pin_locked_until = CASE
+               WHEN (CASE WHEN pin_locked_until IS NOT NULL AND pin_locked_until <= now() THEN 1 ELSE failed_pin_count + 1 END) >= $2
+               THEN now() + make_interval(mins => $3)
+               ELSE NULL
+             END
+         WHERE id = $1
+         RETURNING pin_locked_until`,
+        [userId, PIN_MAX_FAILED_ATTEMPTS, PIN_LOCKOUT_MINUTES],
+      );
+      if (updated.rows[0]!.pin_locked_until !== null) {
+        throw new HttpException(
+          'Wallet PIN temporarily locked due to too many failed attempts. Try again in 30 minutes.',
+          423,
+        );
+      }
+      return false;
+    }
+
+    await this.pool.query(
+      `UPDATE sika.users SET failed_pin_count = 0, pin_locked_until = NULL WHERE id = $1`,
+      [userId],
+    );
+    return true;
   }
 
   async getMe(userId: string) {
@@ -502,6 +607,7 @@ export class AuthService {
       userId: string;
       platformRole: string;
       deviceFingerprint?: string;
+      trustDevice?: boolean;
       deviceId?: string;
       ip?: string;
       userAgent?: string;
@@ -511,13 +617,17 @@ export class AuthService {
 
     if (!deviceId && params.deviceFingerprint) {
       const fpHash = hashForLookup(params.deviceFingerprint, this.config.hashPepper);
+      const trusted = params.trustDevice ?? false;
       const devRes = await client.query(
-        `INSERT INTO devices (user_id, fingerprint_hash, last_ip)
-         VALUES ($1, $2, $3::inet)
+        `INSERT INTO devices (user_id, fingerprint_hash, trusted, last_ip)
+         VALUES ($1, $2, $3, $4::inet)
          ON CONFLICT (user_id, fingerprint_hash)
-         DO UPDATE SET last_seen_at = now(), last_ip = COALESCE(EXCLUDED.last_ip, devices.last_ip)
+         DO UPDATE SET
+           trusted = devices.trusted OR EXCLUDED.trusted,
+           last_seen_at = now(),
+           last_ip = COALESCE(EXCLUDED.last_ip, devices.last_ip)
          RETURNING id`,
-        [params.userId, fpHash, params.ip ?? null],
+        [params.userId, fpHash, trusted, params.ip ?? null],
       );
       deviceId = devRes.rows[0]!.id as string;
     }
