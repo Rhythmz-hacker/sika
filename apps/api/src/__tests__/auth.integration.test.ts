@@ -199,12 +199,38 @@ describe('AuthModule (Phase 2 integration)', () => {
 
     expect(newDeviceLogin.body.requiresOtp).toBe(true);
     expect(newDeviceLogin.body.channel).toBe('sms');
+    expect(newDeviceLogin.body.loginChallenge).toBeTruthy();
     expect(newDeviceLogin.body.tokens).toBeUndefined();
 
+    const loginChallenge = newDeviceLogin.body.loginChallenge as string;
     const otpCode = otpDispatcher.getLastCode(e164, 'login')!;
     expect(otpCode).toMatch(/^\d{6}$/);
 
-    // Verify OTP with newFp -> trusts the device and issues tokens
+    // Mismatched deviceFingerprint with loginChallenge is rejected
+    await request(app.getHttpServer())
+      .post('/v1/auth/otp/verify')
+      .send({
+        destination: phone,
+        purpose: 'login',
+        code: otpCode,
+        deviceFingerprint: 'different-device-fp',
+        loginChallenge,
+      })
+      .expect(401);
+
+    // Mismatched purpose with loginChallenge is rejected
+    await request(app.getHttpServer())
+      .post('/v1/auth/otp/verify')
+      .send({
+        destination: phone,
+        purpose: 'reset_password',
+        code: otpCode,
+        deviceFingerprint: newFp,
+        loginChallenge,
+      })
+      .expect(401);
+
+    // Verify OTP with matching loginChallenge + newFp -> trusts the device and issues tokens
     const verifyRes = await request(app.getHttpServer())
       .post('/v1/auth/otp/verify')
       .send({
@@ -212,6 +238,7 @@ describe('AuthModule (Phase 2 integration)', () => {
         purpose: 'login',
         code: otpCode,
         deviceFingerprint: newFp,
+        loginChallenge,
       })
       .expect(200);
     expect(verifyRes.body.verified).toBe(true);

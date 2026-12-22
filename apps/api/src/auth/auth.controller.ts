@@ -56,6 +56,7 @@ export class AuthController {
       purpose: OtpPurpose;
       code: string;
       deviceFingerprint?: string;
+      loginChallenge?: string;
     },
     @Req() req: Request,
   ) {

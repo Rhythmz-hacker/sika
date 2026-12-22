@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -8,11 +9,15 @@ import {
   Post,
   Query,
   Req,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request } from 'express';
 import type { AuthenticatedUser } from '../auth/auth.types.js';
 import { CurrentUser, JwtAuthGuard } from '../auth/jwt-auth.guard.js';
+import { MAX_KYC_FILE_BYTES } from '../storage/storage.service.js';
 import { OrgMemberGuard, RequireOrgRoles } from './org-member.guard.js';
 import { OrganizationsService } from './organizations.service.js';
 
@@ -105,9 +110,15 @@ export class OrganizationsController {
   @Post('organizations/:orgId/kyc-documents')
   @UseGuards(OrgMemberGuard)
   @RequireOrgRoles('owner', 'admin')
-  addKycDocument(
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: MAX_KYC_FILE_BYTES },
+    }),
+  )
+  uploadKycDocument(
     @Param('orgId') orgId: string,
     @CurrentUser() user: AuthenticatedUser,
+    @UploadedFile() file: Express.Multer.File | undefined,
     @Body()
     body: {
       docType:
@@ -119,11 +130,19 @@ export class OrganizationsController {
         | 'proof_of_address'
         | 'board_resolution'
         | 'other';
-      storageKey: string;
-      sha256: string;
     },
   ) {
-    return this.orgsService.addKycDocument(orgId, user.userId, body);
+    if (!file) {
+      throw new BadRequestException('file is required');
+    }
+    return this.orgsService.uploadKycDocument(orgId, user.userId, body.docType, file.buffer);
+  }
+
+  @Get('organizations/:orgId/kyc-documents/:docId/url')
+  @UseGuards(OrgMemberGuard)
+  @RequireOrgRoles('owner', 'admin')
+  getKycDocumentUrl(@Param('orgId') orgId: string, @Param('docId') docId: string) {
+    return this.orgsService.getKycDocumentSignedUrl(orgId, docId);
   }
 
   @Post('organizations/:orgId/submit-kyc')

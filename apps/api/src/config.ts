@@ -8,6 +8,10 @@ export interface AppConfig {
   hashPepper: string;
   encryptionKeyHex: string;
   consumerWalletLiveEnabled: boolean;
+  minioEndpoint: string;
+  minioAccessKey: string;
+  minioSecretKey: string;
+  minioBucket: string;
 }
 
 export function loadConfig(): AppConfig {
@@ -46,5 +50,9 @@ export function loadConfig(): AppConfig {
     hashPepper,
     encryptionKeyHex,
     consumerWalletLiveEnabled: process.env.CONSUMER_WALLET_LIVE_ENABLED === 'true',
+    minioEndpoint: process.env.MINIO_ENDPOINT ?? 'http://localhost:9000',
+    minioAccessKey: process.env.MINIO_ACCESS_KEY ?? 'sika_minio',
+    minioSecretKey: process.env.MINIO_SECRET_KEY ?? 'sika_minio_dev_password',
+    minioBucket: process.env.MINIO_BUCKET ?? 'sika-kyc',
   };
 }

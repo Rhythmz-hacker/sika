@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import { LedgerService, withTransaction } from '@sika/ledger';
 import {
@@ -16,6 +17,7 @@ import {
 } from '@sika/shared';
 import { loadConfig } from '../config.js';
 import { PG_POOL } from '../database/database.module.js';
+import { detectAllowedKycFileType, StorageService } from '../storage/storage.service.js';
 
 @Injectable()
 export class OrganizationsService {
@@ -24,6 +26,7 @@ export class OrganizationsService {
   constructor(
     @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(LedgerService) private readonly ledger: LedgerService,
+    @Inject(StorageService) private readonly storage: StorageService,
   ) {}
 
   async createOrganization(
@@ -333,33 +336,61 @@ export class OrganizationsService {
     });
   }
 
-  async addKycDocument(
+  async uploadKycDocument(
     orgId: string,
     userId: string,
-    input: {
-      docType:
-        | 'ghana_card_front'
-        | 'ghana_card_back'
-        | 'selfie'
-        | 'business_registration'
-        | 'tin_certificate'
-        | 'proof_of_address'
-        | 'board_resolution'
-        | 'other';
-      storageKey: string;
-      sha256: string;
-    },
+    docType:
+      | 'ghana_card_front'
+      | 'ghana_card_back'
+      | 'selfie'
+      | 'business_registration'
+      | 'tin_certificate'
+      | 'proof_of_address'
+      | 'board_resolution'
+      | 'other',
+    fileBuffer: Buffer,
   ) {
-    if (!input.storageKey || !input.sha256) {
-      throw new BadRequestException('storageKey and sha256 are required');
+    const allowedDocTypes = [
+      'ghana_card_front',
+      'ghana_card_back',
+      'selfie',
+      'business_registration',
+      'tin_certificate',
+      'proof_of_address',
+      'board_resolution',
+      'other',
+    ];
+    if (!allowedDocTypes.includes(docType)) {
+      throw new BadRequestException('Invalid docType');
     }
+
+    const detected = detectAllowedKycFileType(fileBuffer);
+    const key = `kyc/${orgId}/${randomUUID()}.${detected.ext}`;
+    const uploaded = await this.storage.uploadPrivateKycDocument(key, fileBuffer);
+
     const res = await this.pool.query(
       `INSERT INTO sika.kyc_documents (organization_id, user_id, doc_type, storage_key, sha256)
        VALUES ($1, $2, $3, $4, $5)
        RETURNING id, doc_type, storage_key, sha256, status, uploaded_at`,
-      [orgId, userId, input.docType, input.storageKey, input.sha256],
+      [orgId, userId, docType, uploaded.storageKey, uploaded.sha256],
     );
     return res.rows[0];
+  }
+
+  async getKycDocumentSignedUrl(orgId: string, docId: string) {
+    const res = await this.pool.query(
+      `SELECT storage_key FROM sika.kyc_documents WHERE id = $1 AND organization_id = $2`,
+      [docId, orgId],
+    );
+    if (res.rowCount === 0) {
+      throw new NotFoundException('KYC document not found');
+    }
+    const expiresInSeconds = 300;
+    const url = await this.storage.getSignedViewUrl(
+      res.rows[0]!.storage_key as string,
+      expiresInSeconds,
+    );
+    return { url, expiresInSeconds };
   }
 
   async submitForKycReview(orgId: string, userId: string) {

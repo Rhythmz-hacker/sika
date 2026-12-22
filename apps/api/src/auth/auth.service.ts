@@ -185,9 +185,37 @@ export class AuthService implements OnModuleInit {
     purpose: OtpPurpose;
     code: string;
     deviceFingerprint?: string;
+    loginChallenge?: string;
     ip?: string;
     userAgent?: string;
   }): Promise<{ verified: true; tokens?: TokenPair }> {
+    let challengePayload: { sub: string; fpHash: string; purpose: string; type: string } | null =
+      null;
+    if (input.loginChallenge) {
+      try {
+        challengePayload = jwt.verify(input.loginChallenge, this.config.jwtAccessSecret) as {
+          sub: string;
+          fpHash: string;
+          purpose: string;
+          type: string;
+        };
+      } catch {
+        throw new UnauthorizedException('Invalid or expired login challenge');
+      }
+      if (
+        challengePayload.type !== 'login_challenge' ||
+        challengePayload.purpose !== 'login' ||
+        input.purpose !== 'login'
+      ) {
+        throw new UnauthorizedException('Login challenge purpose mismatch');
+      }
+      const expectedFp = input.deviceFingerprint
+        ? hashForLookup(input.deviceFingerprint, this.config.hashPepper)
+        : 'none';
+      if (challengePayload.fpHash !== expectedFp) {
+        throw new UnauthorizedException('Login challenge device mismatch');
+      }
+    }
     let normalized: { kind: 'phone' | 'email'; value: string };
     try {
       normalized = normalizeDestination(input.destination);
@@ -230,6 +258,11 @@ export class AuthService implements OnModuleInit {
         throw new UnauthorizedException('Invalid or expired OTP');
       }
 
+      const userId = challenge.user_id as string | null;
+      if (challengePayload && userId !== challengePayload.sub) {
+        throw new UnauthorizedException('Login challenge user mismatch');
+      }
+
       const consumed = await client.query(
         `UPDATE otp_challenges SET consumed_at = now()
          WHERE id = $1 AND consumed_at IS NULL AND attempts < $2
@@ -240,7 +273,6 @@ export class AuthService implements OnModuleInit {
         throw new UnauthorizedException('Invalid or expired OTP');
       }
 
-      const userId = challenge.user_id as string | null;
       if (!userId) {
         return { verified: true };
       }
@@ -292,6 +324,7 @@ export class AuthService implements OnModuleInit {
         requiresOtp: true;
         channel: OtpChannel;
         expiresInSeconds: number;
+        loginChallenge: string;
       }
     | {
         requiresOtp: false;
@@ -392,10 +425,19 @@ export class AuthService implements OnModuleInit {
       const destination = (user.phone_e164 as string | null) ?? (user.email as string);
       const channel: OtpChannel = user.phone_e164 ? 'sms' : 'email';
       await this.requestOtp({ destination, purpose: 'login', channel });
+      const fpHash = input.deviceFingerprint
+        ? hashForLookup(input.deviceFingerprint, this.config.hashPepper)
+        : 'none';
+      const loginChallenge = jwt.sign(
+        { type: 'login_challenge', sub: userId, fpHash, purpose: 'login' },
+        this.config.jwtAccessSecret,
+        { expiresIn: OTP_TTL_SECONDS },
+      );
       return {
         requiresOtp: true,
         channel,
         expiresInSeconds: OTP_TTL_SECONDS,
+        loginChallenge,
       };
     }
 
