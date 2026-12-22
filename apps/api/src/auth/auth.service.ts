@@ -776,20 +776,34 @@ export class AuthService implements OnModuleInit {
     );
   }
 
-  async setWalletPin(userId: string, pin: string): Promise<void> {
+  async setWalletPin(userId: string, pin: string, otpCode?: string): Promise<void> {
     if (!/^\d{4,6}$/.test(pin)) {
       throw new BadRequestException('Wallet PIN must be 4 to 6 digits');
     }
     const existing = await this.pool.query(
-      `SELECT wallet_pin_hash FROM sika.users WHERE id = $1`,
+      `SELECT wallet_pin_hash, pin_reset_required, phone_e164 FROM sika.users WHERE id = $1`,
       [userId],
     );
-    const hadPin = Boolean(existing.rows[0]?.wallet_pin_hash);
+    const row = existing.rows[0];
+    if (!row) {
+      throw new UnauthorizedException('User not found');
+    }
+    if (row.pin_reset_required) {
+      if (!otpCode?.trim() || !row.phone_e164) {
+        throw new BadRequestException('SMS OTP verification is required to set a new PIN after reset');
+      }
+      await this.verifyOtp({
+        destination: row.phone_e164 as string,
+        purpose: 'wallet_pin_reset',
+        code: otpCode.trim(),
+      });
+    }
+    const hadPin = Boolean(row.wallet_pin_hash);
     const pinHash = await argon2.hash(pin, { type: argon2.argon2id });
     await withTransaction(this.pool, async (client) => {
       await client.query(
         `UPDATE sika.users
-         SET wallet_pin_hash = $1, failed_pin_count = 0, pin_locked_until = NULL
+         SET wallet_pin_hash = $1, failed_pin_count = 0, pin_locked_until = NULL, pin_reset_required = false
          WHERE id = $2`,
         [pinHash, userId],
       );

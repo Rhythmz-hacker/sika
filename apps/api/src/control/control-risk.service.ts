@@ -1,6 +1,7 @@
-import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type pg from 'pg';
 import { withTransaction } from '@sika/ledger';
+import { loadConfig } from '../config.js';
 import { PG_POOL } from '../database/database.module.js';
 
 @Injectable()
@@ -233,18 +234,110 @@ export class ControlRiskService {
     notes: string,
   ) {
     if (!notes?.trim()) throw new BadRequestException('notes/reason is required');
-    const res = await this.pool.query(
-      `UPDATE sika.privacy_requests
-       SET status = $1, completed_by = $2, notes = $3, completed_at = now()
-       WHERE id = $4 RETURNING id, status`,
-      [status, staffUserId, notes.trim(), reqId],
+    return withTransaction(this.pool, async (client) => {
+      const reqRes = await client.query(
+        `SELECT id, user_id, request_type, status FROM sika.privacy_requests WHERE id = $1 FOR UPDATE`,
+        [reqId],
+      );
+      if (reqRes.rowCount === 0) throw new NotFoundException('Privacy request not found');
+      const pr = reqRes.rows[0]!;
+      let anonId: string | null = null;
+
+      if (status === 'completed' && pr.request_type === 'delete') {
+        anonId = `anon_${(pr.user_id as string).slice(0, 8)}`;
+        // Anonymise personal data while keeping payments, ledger_entries, and audit_logs intact
+        await client.query(
+          `UPDATE sika.users
+           SET full_name = $1,
+               email = $2,
+               phone_e164 = NULL,
+               ghana_card_ciphertext = NULL,
+               ghana_card_hash = NULL,
+               sika_tag = NULL,
+               password_hash = NULL,
+               wallet_pin_hash = NULL,
+               status = 'suspended'
+           WHERE id = $3`,
+          [`Deleted User ${anonId}`, `${anonId}@deleted.sika.invalid`, pr.user_id],
+        );
+        await client.query(
+          `UPDATE sika.devices
+           SET fingerprint_hash = $1 || '-' || id::text,
+               push_token = NULL,
+               last_ip = NULL,
+               trusted = false
+           WHERE user_id = $2`,
+          [anonId, pr.user_id],
+        );
+        await client.query(
+          `UPDATE sika.sessions
+           SET revoked_at = COALESCE(revoked_at, now()),
+               ip = NULL,
+               user_agent = NULL,
+               device_name = NULL
+           WHERE user_id = $1`,
+          [pr.user_id],
+        );
+      }
+
+      await client.query(
+        `UPDATE sika.privacy_requests
+         SET status = $1, completed_by = $2, notes = $3, completed_at = now()
+         WHERE id = $4`,
+        [status, staffUserId, notes.trim(), reqId],
+      );
+
+      await client.query(
+        `INSERT INTO sika.audit_logs (actor_type, actor_id, action, entity_type, entity_id, after)
+         VALUES ('user', $1, 'control.privacy_request_decided', 'privacy_request', $2, $3::jsonb)`,
+        [staffUserId, reqId, JSON.stringify({ status, anonId, notes: notes.trim() })],
+      );
+
+      return { id: reqId, status, ...(anonId ? { anonId } : {}) };
+    });
+  }
+
+  async deleteFinancialRecords(reqId: string, staffUserId: string, reason: string) {
+    if (!reason?.trim()) throw new BadRequestException('reason is required');
+    const reqRes = await this.pool.query(
+      `SELECT id, user_id FROM sika.privacy_requests WHERE id = $1`,
+      [reqId],
     );
-    if (res.rowCount === 0) throw new NotFoundException('Privacy request not found');
-    await this.pool.query(
-      `INSERT INTO sika.audit_logs (actor_type, actor_id, action, entity_type, entity_id, after)
-       VALUES ('user', $1, 'control.privacy_request_decided', 'privacy_request', $2, $3::jsonb)`,
-      [staffUserId, reqId, JSON.stringify({ status, notes: notes.trim() })],
+    if (reqRes.rowCount === 0) throw new NotFoundException('Privacy request not found');
+    const userId = reqRes.rows[0]!.user_id as string;
+
+    const settingRes = await this.pool.query<{ value_json: { years?: number } }>(
+      `SELECT value_json FROM sika.platform_settings WHERE key = 'FINANCIAL_RECORD_RETENTION_YEARS'`,
     );
-    return res.rows[0];
+    const retentionYears =
+      settingRes.rows[0]?.value_json?.years ?? loadConfig().financialRecordRetentionYears;
+
+    const recentRes = await this.pool.query<{ has_recent: boolean }>(
+      `SELECT (
+         EXISTS (
+           SELECT 1 FROM sika.payments p
+           JOIN sika.customers c ON c.id = p.customer_id
+           WHERE c.user_id = $1 AND p.created_at >= now() - make_interval(years => $2)
+         )
+         OR EXISTS (
+           SELECT 1 FROM sika.transfers t
+           JOIN sika.wallets w ON w.id = t.from_wallet_id OR w.id = t.to_wallet_id
+           WHERE w.user_id = $1 AND t.created_at >= now() - make_interval(years => $2)
+         )
+         OR EXISTS (
+           SELECT 1 FROM sika.bill_payments bp
+           JOIN sika.wallets w ON w.id = bp.wallet_id
+           WHERE w.user_id = $1 AND bp.created_at >= now() - make_interval(years => $2)
+         )
+       ) AS has_recent`,
+      [userId, retentionYears],
+    );
+
+    if (recentRes.rows[0]?.has_recent) {
+      throw new ConflictException(
+        `Cannot delete financial records within the ${retentionYears}-year retention period`,
+      );
+    }
+    return { id: reqId, userId, retentionYears, deleted: false, message: 'No records eligible' };
   }
 }

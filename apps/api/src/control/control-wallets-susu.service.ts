@@ -106,7 +106,9 @@ export class ControlWalletsSusuService {
         await client.query(`UPDATE sika.wallets SET kyc_tier = $1::sika.kyc_tier WHERE user_id = $2`, [body.tier, userId]);
       } else if (action === 'reset_pin') {
         await client.query(
-          `UPDATE sika.users SET wallet_pin_hash = NULL, failed_pin_count = 0, pin_locked_until = NULL WHERE id = $1`,
+          `UPDATE sika.users
+           SET wallet_pin_hash = NULL, failed_pin_count = 0, pin_locked_until = NULL, pin_reset_required = true
+           WHERE id = $1`,
           [userId],
         );
         await client.query(`UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [userId]);
@@ -123,7 +125,12 @@ export class ControlWalletsSusuService {
         [staffUserId, `control.wallet_${action}`, userId, JSON.stringify({ ...body, reason: body.reason.trim() })],
       );
 
-      return { userId, action, ok: true };
+      return {
+        userId,
+        action,
+        ok: true,
+        ...(action === 'reset_pin' ? { requiresSmsPinSetup: true } : {}),
+      };
     });
   }
 

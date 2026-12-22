@@ -392,6 +392,17 @@ export class ControlController {
     return this.risk.completePrivacyRequest(reqId, user.userId, body.status, body.notes);
   }
 
+  @Post('risk/privacy/:reqId/delete-financial-records')
+  @HttpCode(200)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  deleteFinancialRecords(
+    @Param('reqId') reqId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+  ) {
+    return this.risk.deleteFinancialRecords(reqId, user.userId, body.reason);
+  }
+
   // ---- Step 7: Wallet Users & Susu ----
   @Get('wallet-users')
   @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
@@ -529,12 +540,29 @@ export class ControlController {
 
   @Patch('pricing/rules/:ruleId')
   @RequirePlatformRoles('ops_admin', 'super_admin')
-  updatePricingRule(
+  updatePricingRule() {
+    return this.opsSys.updatePricingRule();
+  }
+
+  @Post('pricing/rules/:ruleId/request')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  requestPricingChange(
     @Param('ruleId') ruleId: string,
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: { percentBps?: number; fixedMinor?: number; minMinor?: number; capMinor?: number | null; reason: string },
   ) {
-    return this.opsSys.updatePricingRule(ruleId, user.userId, body);
+    return this.opsSys.requestPricingChange(ruleId, user.userId, body);
+  }
+
+  @Post('pricing/requests/:reqId/decide')
+  @HttpCode(200)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  decidePricingChange(
+    @Param('reqId') reqId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { decision: 'approved' | 'rejected'; reason: string },
+  ) {
+    return this.opsSys.decidePricingChange(reqId, user.userId, body.decision, body.reason);
   }
 
   @Get('settings')
@@ -551,6 +579,17 @@ export class ControlController {
     @Body() body: { role: 'none' | 'support' | 'risk_analyst' | 'finance' | 'ops_admin' | 'super_admin'; reason: string },
   ) {
     return this.opsSys.updateStaffRole(userId, user.userId, body.role, body.reason);
+  }
+
+  @Post('settings/staff/:userId/deactivate')
+  @HttpCode(200)
+  @RequirePlatformRoles('super_admin')
+  deactivateStaff(
+    @Param('userId') userId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+  ) {
+    return this.opsSys.deactivateStaff(userId, user.userId, body.reason);
   }
 
   @Patch('settings/config/:key')

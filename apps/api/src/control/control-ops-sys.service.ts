@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
@@ -242,47 +243,104 @@ export class ControlOpsSysService {
   }
 
   async getPricing() {
-    const [plans, rules, overrides] = await Promise.all([
+    const [plans, rules, overrides, changeRequests] = await Promise.all([
       this.pool.query(`SELECT * FROM sika.pricing_plans ORDER BY name ASC`),
       this.pool.query(`SELECT * FROM sika.pricing_rules ORDER BY rail ASC`),
       this.pool.query(
         `SELECT op.*, o.display_name FROM sika.organization_pricing op
          JOIN sika.organizations o ON o.id = op.organization_id LIMIT 50`,
       ),
+      this.pool.query(
+        `SELECT pcr.*, u.full_name AS requester_name
+         FROM sika.pricing_change_requests pcr
+         JOIN sika.users u ON u.id = pcr.requested_by
+         ORDER BY pcr.created_at DESC LIMIT 30`,
+      ),
     ]);
-    return { plans: plans.rows, rules: rules.rows, overrides: overrides.rows };
+    return { plans: plans.rows, rules: rules.rows, overrides: overrides.rows, changeRequests: changeRequests.rows };
   }
 
-  async updatePricingRule(
+  async requestPricingChange(
     ruleId: string,
     staffUserId: string,
     body: { percentBps?: number; fixedMinor?: number; minMinor?: number; capMinor?: number | null; reason: string },
   ) {
     if (!body.reason?.trim()) throw new BadRequestException('reason is required');
+    const cur = await this.pool.query(`SELECT * FROM sika.pricing_rules WHERE id = $1`, [ruleId]);
+    if (cur.rowCount === 0) throw new NotFoundException('Pricing rule not found');
+    const r = cur.rows[0]!;
+    const nextBps = body.percentBps ?? r.percent_bps;
+    const nextFixed = body.fixedMinor ?? r.fixed_minor;
+    const nextMin = body.minMinor ?? r.min_minor;
+    const nextCap = body.capMinor !== undefined ? body.capMinor : r.cap_minor;
+
+    const res = await this.pool.query(
+      `INSERT INTO sika.pricing_change_requests
+         (pricing_rule_id, percent_bps, fixed_minor, min_minor, cap_minor, reason, requested_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [ruleId, nextBps, nextFixed, nextMin, nextCap, body.reason.trim(), staffUserId],
+    );
+    await this.pool.query(
+      `INSERT INTO sika.audit_logs (actor_type, actor_id, action, entity_type, entity_id, after)
+       VALUES ('user', $1, 'control.pricing_change_requested', 'pricing_change_request', $2, $3::jsonb)`,
+      [staffUserId, res.rows[0]!.id, JSON.stringify({ ruleId, percentBps: nextBps, fixedMinor: nextFixed, reason: body.reason.trim() })],
+    );
+    return res.rows[0];
+  }
+
+  async decidePricingChange(
+    reqId: string,
+    staffUserId: string,
+    decision: 'approved' | 'rejected',
+    reason: string,
+  ) {
+    if (!reason?.trim()) throw new BadRequestException('reason is required');
     return withTransaction(this.pool, async (client) => {
-      const cur = await client.query(`SELECT * FROM sika.pricing_rules WHERE id = $1 FOR UPDATE`, [ruleId]);
-      if (cur.rowCount === 0) throw new NotFoundException('Pricing rule not found');
-      const r = cur.rows[0]!;
-      const nextBps = body.percentBps ?? r.percent_bps;
-      const nextFixed = body.fixedMinor ?? r.fixed_minor;
-      const nextMin = body.minMinor ?? r.min_minor;
-      const nextCap = body.capMinor !== undefined ? body.capMinor : r.cap_minor;
+      const reqRes = await client.query(`SELECT * FROM sika.pricing_change_requests WHERE id = $1 FOR UPDATE`, [reqId]);
+      if (reqRes.rowCount === 0) throw new NotFoundException('Pricing change request not found');
+      const pr = reqRes.rows[0]!;
+      if (pr.status !== 'pending') throw new ConflictException('Pricing change request already decided');
+      if (pr.requested_by === staffUserId) {
+        throw new ConflictException('Pricing changes require a second person approval');
+      }
+
+      const ruleRes = await client.query(`SELECT * FROM sika.pricing_rules WHERE id = $1 FOR UPDATE`, [pr.pricing_rule_id]);
+      const beforeRule = ruleRes.rows[0]!;
+
       await client.query(
-        `UPDATE sika.pricing_rules SET percent_bps = $1, fixed_minor = $2, min_minor = $3, cap_minor = $4 WHERE id = $5`,
-        [nextBps, nextFixed, nextMin, nextCap, ruleId],
+        `UPDATE sika.pricing_change_requests
+         SET status = $1, approved_by = $2, decision_reason = $3, decided_at = now()
+         WHERE id = $4`,
+        [decision, staffUserId, reason.trim(), reqId],
       );
+
+      if (decision === 'approved') {
+        await client.query(
+          `UPDATE sika.pricing_rules
+           SET percent_bps = $1, fixed_minor = $2, min_minor = $3, cap_minor = $4
+           WHERE id = $5`,
+          [pr.percent_bps, pr.fixed_minor, pr.min_minor, pr.cap_minor, pr.pricing_rule_id],
+        );
+      }
+
       await client.query(
         `INSERT INTO sika.audit_logs (actor_type, actor_id, action, entity_type, entity_id, before, after)
-         VALUES ('user', $1, 'control.pricing_rule_updated', 'pricing_rule', $2, $3::jsonb, $4::jsonb)`,
+         VALUES ('user', $1, $2, 'pricing_rule', $3, $4::jsonb, $5::jsonb)`,
         [
           staffUserId,
-          ruleId,
-          JSON.stringify({ percentBps: r.percent_bps, fixedMinor: r.fixed_minor }),
-          JSON.stringify({ percentBps: nextBps, fixedMinor: nextFixed, reason: body.reason.trim() }),
+          `control.pricing_change_${decision}`,
+          pr.pricing_rule_id,
+          JSON.stringify({ percentBps: beforeRule.percent_bps, fixedMinor: beforeRule.fixed_minor, minMinor: beforeRule.min_minor, capMinor: beforeRule.cap_minor }),
+          JSON.stringify({ percentBps: pr.percent_bps, fixedMinor: pr.fixed_minor, minMinor: pr.min_minor, capMinor: pr.cap_minor, reason: reason.trim() }),
         ],
       );
-      return { id: ruleId, percentBps: nextBps, fixedMinor: nextFixed };
+
+      return { id: reqId, status: decision, pricingRuleId: pr.pricing_rule_id };
     });
+  }
+
+  async updatePricingRule() {
+    throw new BadRequestException('Pricing changes require two-person approval via /v1/control/pricing/rules/:ruleId/request');
   }
 
   // ---- Step 9: Settings, Staff & Roles, Two-Person Feature Flags, Audit Log ----
@@ -319,9 +377,28 @@ export class ControlOpsSysService {
     reason: string,
   ) {
     if (!reason?.trim()) throw new BadRequestException('reason is required');
+    if (targetUserId === staffUserId) {
+      throw new ConflictException('Nobody can change their own platform_role');
+    }
     return withTransaction(this.pool, async (client) => {
-      const cur = await client.query(`SELECT id, platform_role FROM sika.users WHERE id = $1 FOR UPDATE`, [targetUserId]);
+      const actorRes = await client.query(`SELECT platform_role FROM sika.users WHERE id = $1`, [staffUserId]);
+      if (actorRes.rows[0]?.platform_role !== 'super_admin') {
+        throw new ForbiddenException('Only super_admin can change staff roles or grant super_admin');
+      }
+
+      const cur = await client.query(`SELECT id, platform_role, status FROM sika.users WHERE id = $1 FOR UPDATE`, [targetUserId]);
       if (cur.rowCount === 0) throw new NotFoundException('User not found');
+
+      if (cur.rows[0]!.platform_role === 'super_admin' && role !== 'super_admin') {
+        const remaining = await client.query<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS cnt FROM sika.users WHERE platform_role = 'super_admin' AND status = 'active' AND id <> $1`,
+          [targetUserId],
+        );
+        if ((remaining.rows[0]?.cnt ?? 0) === 0) {
+          throw new ConflictException('Cannot demote the last active super_admin');
+        }
+      }
+
       await client.query(`UPDATE sika.users SET platform_role = $1::sika.platform_role WHERE id = $2`, [role, targetUserId]);
       await client.query(
         `INSERT INTO sika.audit_logs (actor_type, actor_id, action, entity_type, entity_id, before, after)
@@ -332,10 +409,49 @@ export class ControlOpsSysService {
     });
   }
 
+  async deactivateStaff(targetUserId: string, staffUserId: string, reason: string) {
+    if (!reason?.trim()) throw new BadRequestException('reason is required');
+    if (targetUserId === staffUserId) {
+      throw new ConflictException('You cannot deactivate yourself');
+    }
+    return withTransaction(this.pool, async (client) => {
+      const actorRes = await client.query(`SELECT platform_role FROM sika.users WHERE id = $1`, [staffUserId]);
+      if (actorRes.rows[0]?.platform_role !== 'super_admin') {
+        throw new ForbiddenException('Only super_admin can deactivate staff');
+      }
+
+      const cur = await client.query(`SELECT id, platform_role, status FROM sika.users WHERE id = $1 FOR UPDATE`, [targetUserId]);
+      if (cur.rowCount === 0) throw new NotFoundException('User not found');
+
+      if (cur.rows[0]!.platform_role === 'super_admin') {
+        const remaining = await client.query<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS cnt FROM sika.users WHERE platform_role = 'super_admin' AND status = 'active' AND id <> $1`,
+          [targetUserId],
+        );
+        if ((remaining.rows[0]?.cnt ?? 0) === 0) {
+          throw new ConflictException('Cannot deactivate the last active super_admin');
+        }
+      }
+
+      await client.query(`UPDATE sika.users SET status = 'suspended' WHERE id = $1`, [targetUserId]);
+      await client.query(`UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [targetUserId]);
+      await client.query(
+        `INSERT INTO sika.audit_logs (actor_type, actor_id, action, entity_type, entity_id, before, after)
+         VALUES ('user', $1, 'control.staff_deactivated', 'user', $2, $3::jsonb, $4::jsonb)`,
+        [staffUserId, targetUserId, JSON.stringify({ status: cur.rows[0]!.status }), JSON.stringify({ status: 'suspended', reason: reason.trim() })],
+      );
+      return { userId: targetUserId, status: 'suspended' };
+    });
+  }
+
   async updatePlatformSetting(key: string, staffUserId: string, valueJson: Record<string, unknown>, reason: string) {
     if (!reason?.trim()) throw new BadRequestException('reason is required');
-    if (key === 'CONSUMER_WALLET_LIVE_ENABLED') {
-      throw new BadRequestException('Money-related feature flags require two-person approval via feature-flags endpoint');
+    const existing = await this.pool.query<{ money_related: boolean }>(
+      `SELECT money_related FROM sika.platform_settings WHERE key = $1`,
+      [key],
+    );
+    if (existing.rows[0]?.money_related) {
+      throw new BadRequestException('Money-related feature flags require two-person super_admin approval via feature-flags endpoint');
     }
     const res = await this.pool.query(
       `INSERT INTO sika.platform_settings (key, value_json, updated_by, updated_at)

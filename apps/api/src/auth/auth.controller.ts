@@ -31,14 +31,14 @@ export class AuthController {
   ) {}
 
   @Get('test-otp')
-  getTestOtp(@Query('destination') destination: string) {
+  getTestOtp(@Query('destination') destination: string, @Query('purpose') purpose?: OtpPurpose) {
     if (loadConfig().nodeEnv !== 'test') {
       throw new NotFoundException();
     }
     const norm = destination.includes('@')
       ? destination.trim().toLowerCase()
       : normalizeGhanaPhone(destination);
-    return { code: this.otpDispatcher.getLastCode(norm, 'login') ?? null };
+    return { code: this.otpDispatcher.getLastCode(norm, purpose ?? 'login') ?? null };
   }
 
   @Post('register')
@@ -165,8 +165,11 @@ export class AuthController {
   @Post('wallet-pin')
   @HttpCode(204)
   @UseGuards(JwtAuthGuard)
-  async setWalletPin(@CurrentUser() user: AuthenticatedUser, @Body() body: { pin: string }) {
-    await this.authService.setWalletPin(user.userId, body.pin);
+  async setWalletPin(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { pin: string; otpCode?: string },
+  ) {
+    await this.authService.setWalletPin(user.userId, body.pin, body.otpCode);
   }
 
   @Post('wallet-pin/verify')

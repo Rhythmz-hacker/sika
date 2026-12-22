@@ -15,6 +15,7 @@ export interface AppConfig {
   minioBucket: string;
   sandboxCallbackSecret: string;
   paystackSecretKey: string;
+  financialRecordRetentionYears: number;
 }
 
 const DEV_DEFAULTS = new Set([
@@ -83,6 +84,7 @@ export function loadConfig(): AppConfig {
       minioBucket: process.env.MINIO_BUCKET ?? 'sika-kyc',
       sandboxCallbackSecret: process.env.SANDBOX_CALLBACK_SECRET ?? '',
       paystackSecretKey: process.env.PAYSTACK_SECRET_KEY ?? '',
+      financialRecordRetentionYears: Number(process.env.FINANCIAL_RECORD_RETENTION_YEARS ?? 7),
     };
   }
 
@@ -110,5 +112,6 @@ export function loadConfig(): AppConfig {
     sandboxCallbackSecret:
       process.env.SANDBOX_CALLBACK_SECRET ?? 'sika-dev-sandbox-callback-secret',
     paystackSecretKey: process.env.PAYSTACK_SECRET_KEY ?? '',
+    financialRecordRetentionYears: Number(process.env.FINANCIAL_RECORD_RETENTION_YEARS ?? 7),
   };
 }
