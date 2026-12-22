@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import argon2 from 'argon2';
+import { createServer, type Server } from 'node:http';
 import { type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type pg from 'pg';
@@ -12,12 +13,68 @@ import { REDIS_CLIENT } from '../redis/redis.module.js';
 // @ts-expect-error ESM script helper
 import { createControlOwner } from '../../../../scripts/create-owner.mjs';
 
+const VALID_PDF = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n');
+
+function startLocalS3Stub(): Promise<{ server: Server; endpoint: string }> {
+  const objects = new Map<string, Buffer>();
+  const buckets = new Set<string>();
+  const server = createServer((req, res) => {
+    const urlPath = (req.url ?? '/').split('?')[0]!;
+    const parts = urlPath.replace(/^\/+/, '').split('/');
+    const bucket = parts[0] ?? '';
+    const key = parts.slice(1).join('/');
+    if (req.method === 'HEAD' && !key) {
+      res.statusCode = buckets.has(bucket) ? 200 : 404;
+      res.end();
+      return;
+    }
+    if (req.method === 'PUT' && !key) {
+      buckets.add(bucket);
+      res.statusCode = 200;
+      res.end();
+      return;
+    }
+    if (req.method === 'PUT' && key) {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        objects.set(`${bucket}/${key}`, Buffer.concat(chunks));
+        res.statusCode = 200;
+        res.setHeader('ETag', '"stub-etag"');
+        res.end();
+      });
+      return;
+    }
+    if (req.method === 'GET' && key) {
+      const buf = objects.get(`${bucket}/${key}`);
+      res.statusCode = buf ? 200 : 404;
+      res.end(buf ?? 'Not Found');
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as { port: number };
+      resolve({ server, endpoint: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
 describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
   let app: INestApplication;
   let pool: pg.Pool;
   let redis: Redis;
+  let s3Server: Server;
 
   beforeAll(async () => {
+    const s3 = await startLocalS3Stub();
+    s3Server = s3.server;
+    process.env.MINIO_ENDPOINT = s3.endpoint;
+    process.env.MINIO_ACCESS_KEY = 'minioadmin';
+    process.env.MINIO_SECRET_KEY = 'minioadmin';
+
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
@@ -35,6 +92,7 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
 
   afterAll(async () => {
     await app.close();
+    await new Promise<void>((resolve) => s3Server.close(() => resolve()));
   });
 
   async function registerUser(label: string) {
@@ -59,27 +117,37 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
     };
   }
 
-  async function signInAsStaff(email: string, password: string, deviceFp: string) {
-    const loginRes = await request(app.getHttpServer())
-      .post('/v1/auth/login')
-      .send({ identifier: email, password, deviceFingerprint: deviceFp })
-      .expect(200);
-
-    if (loginRes.body.tokens?.accessToken) {
-      return loginRes.body.tokens.accessToken as string;
-    }
-
-    const challenge = loginRes.body.loginChallenge as string;
-    const otpRes = await request(app.getHttpServer())
-      .post('/v1/auth/otp/verify')
-      .send({
-        destination: email,
-        purpose: 'login',
-        code: '000000', // will fail unless we read from OtpDispatcher
-        loginChallenge: challenge,
-      });
-    return otpRes.body.tokens?.accessToken as string;
+  async function uploadDoc(token: string, orgId: string, docType: string, expiresAt?: string) {
+    const req = request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/kyc-documents`)
+      .set('Authorization', `Bearer ${token}`)
+      .field('docType', docType);
+    if (expiresAt) req.field('expiresAt', expiresAt);
+    const res = await req.attach('file', VALID_PDF, `${docType}.pdf`).expect(201);
+    return res.body.id as string;
   }
+
+  it('migration 0007 includes all new document_type enum values', async () => {
+    const res = await pool.query(
+      `SELECT e.enumlabel
+       FROM pg_enum e
+       JOIN pg_type t ON t.oid = e.enumtypid
+       JOIN pg_namespace n ON n.oid = t.typnamespace
+       WHERE n.nspname = 'sika' AND t.typname = 'document_type'`,
+    );
+    const labels = res.rows.map((r) => r.enumlabel as string);
+    for (const expected of [
+      'form_3',
+      'form_20',
+      'certificate_of_incorporation',
+      'partnership_certificate',
+      'beneficial_ownership',
+      'sector_licence',
+      'partner_agreement',
+    ]) {
+      expect(labels).toContain(expected);
+    }
+  });
 
   it('create-owner CLI helper refuses to run if a super_admin already exists unless --force + --note', async () => {
     await pool.query(`UPDATE sika.users SET platform_role = 'none' WHERE platform_role = 'super_admin'`);
@@ -114,6 +182,286 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
     expect(forced.userId).toBeTruthy();
   });
 
+  it('go-live checklist: starter vs registered, per-doc reject + resubmit only rejected, strict approval gate, flags, and 30-day expiry reminder', async () => {
+    const owner = await registerUser('golive');
+    const risk = await registerUser('golive-risk');
+    await pool.query(`UPDATE sika.users SET platform_role = 'risk_analyst' WHERE id = $1`, [risk.userId]);
+
+    // Set Ghana Card on owner and create a second org to trigger duplicate flag
+    const suffix = `${Date.now()}`.slice(-9);
+    await request(app.getHttpServer())
+      .post('/v1/users/me/ghana-card')
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ ghanaCardNumber: `GHA-${suffix}-1` })
+      .expect(200);
+
+    await request(app.getHttpServer())
+      .post('/v1/organizations')
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ type: 'merchant', displayName: 'Other Org' })
+      .expect(201);
+
+    const orgRes = await request(app.getHttpServer())
+      .post('/v1/organizations')
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ type: 'merchant', displayName: 'Kumasi Spices', legalName: 'Kumasi Spices Ltd' })
+      .expect(201);
+    const orgId = orgRes.body.id as string;
+
+    // Registered limited_company checklist includes form_3
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/business-profile`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({
+        businessType: 'limited_company',
+        businessTier: 'registered',
+        registrationNumber: `CS-${suffix}`,
+        acceptTermsVersion: 'v1.0',
+      })
+      .expect(200);
+    const regChecklist = await request(app.getHttpServer())
+      .get(`/v1/organizations/${orgId}/go-live-checklist`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .expect(200);
+    expect(regChecklist.body.items.some((i: { docType: string }) => i.docType === 'form_3')).toBe(true);
+
+    // Switch to starter checklist (5 required docs, no form_3)
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/business-profile`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ businessType: 'starter', businessTier: 'starter', acceptTermsVersion: 'v1.0' })
+      .expect(200);
+    const starterChecklist = await request(app.getHttpServer())
+      .get(`/v1/organizations/${orgId}/go-live-checklist`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .expect(200);
+    expect(starterChecklist.body.items.some((i: { docType: string }) => i.docType === 'form_3')).toBe(false);
+
+    // Add settlement account with mismatched name to trigger name_match_flagged
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/settlement-accounts`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ kind: 'mobile_money', rail: 'mtn_momo', accountNumber: '0244123456' })
+      .expect(201);
+    await pool.query(
+      `UPDATE sika.settlement_accounts SET resolved_name = 'Completely Different Person' WHERE organization_id = $1`,
+      [orgId],
+    );
+
+    // Upload all 5 starter docs (ghana_card_front expires in 10 days)
+    const in10Days = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString();
+    const docIds = {
+      ghana_card_front: await uploadDoc(owner.accessToken, orgId, 'ghana_card_front', in10Days),
+      ghana_card_back: await uploadDoc(owner.accessToken, orgId, 'ghana_card_back'),
+      selfie: await uploadDoc(owner.accessToken, orgId, 'selfie'),
+      tin_certificate: await uploadDoc(owner.accessToken, orgId, 'tin_certificate'),
+      proof_of_address: await uploadDoc(owner.accessToken, orgId, 'proof_of_address'),
+    };
+
+    const subRes = await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/submit-kyc`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({})
+      .expect(200);
+    expect(subRes.body.nameMatchFlagged).toBe(true);
+    expect(subRes.body.duplicateFlagged).toBe(true);
+
+    // Risk analyst approves 4 docs and rejects ONLY selfie
+    for (const key of ['ghana_card_front', 'ghana_card_back', 'tin_certificate', 'proof_of_address'] as const) {
+      await request(app.getHttpServer())
+        .post(`/v1/control/kyc-documents/${docIds[key]}/decision`)
+        .set('Authorization', `Bearer ${risk.accessToken}`)
+        .send({ decision: 'approved' })
+        .expect(200);
+    }
+    await request(app.getHttpServer())
+      .post(`/v1/control/kyc-documents/${docIds.selfie}/decision`)
+      .set('Authorization', `Bearer ${risk.accessToken}`)
+      .send({ decision: 'rejected', reason: 'Face is blurry' })
+      .expect(200);
+
+    // Cannot approve org while selfie is rejected
+    await request(app.getHttpServer())
+      .post(`/v1/control/organizations/${orgId}/kyc-decision`)
+      .set('Authorization', `Bearer ${risk.accessToken}`)
+      .send({ decision: 'approved' })
+      .expect(400);
+
+    // Business resubmits ONLY selfie
+    const newSelfieId = await uploadDoc(owner.accessToken, orgId, 'selfie');
+    const afterResubmit = await request(app.getHttpServer())
+      .get(`/v1/organizations/${orgId}/go-live-checklist`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .expect(200);
+    const frontItem = afterResubmit.body.items.find((i: { docType: string }) => i.docType === 'ghana_card_front');
+    const selfieItem = afterResubmit.body.items.find((i: { docType: string }) => i.docType === 'selfie');
+    expect(frontItem.status).toBe('approved');
+    expect(selfieItem.status).toBe('pending');
+
+    // Approve new selfie -> now org KYC approval succeeds and org goes live
+    await request(app.getHttpServer())
+      .post(`/v1/control/kyc-documents/${newSelfieId}/decision`)
+      .set('Authorization', `Bearer ${risk.accessToken}`)
+      .send({ decision: 'approved' })
+      .expect(200);
+
+    const liveRes = await request(app.getHttpServer())
+      .post(`/v1/control/organizations/${orgId}/kyc-decision`)
+      .set('Authorization', `Bearer ${risk.accessToken}`)
+      .send({ decision: 'approved', notes: 'All docs verified' })
+      .expect(200);
+    expect(liveRes.body.status).toBe('live');
+
+    // Expiry reminder job creates notification for ghana_card_front (expires in 10 days)
+    const expRes = await request(app.getHttpServer())
+      .post('/v1/control/kyc-documents/check-expiring')
+      .set('Authorization', `Bearer ${risk.accessToken}`)
+      .send({})
+      .expect(200);
+    expect(expRes.body.documentIds).toContain(docIds.ghana_card_front);
+    const notif = await pool.query(
+      `SELECT template FROM sika.notifications WHERE organization_id = $1 AND template = 'kyc_document_expiring'`,
+      [orgId],
+    );
+    expect(notif.rowCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it('partner application: apply, review in Control, reject and approve', async () => {
+    const partner = await registerUser('partner');
+    const risk = await registerUser('partner-risk');
+    await pool.query(`UPDATE sika.users SET platform_role = 'risk_analyst' WHERE id = $1`, [risk.userId]);
+
+    const pOrg = await request(app.getHttpServer())
+      .post('/v1/organizations')
+      .set('Authorization', `Bearer ${partner.accessToken}`)
+      .send({ type: 'reseller', displayName: 'Accra Reseller Hub', legalName: 'Accra Reseller Hub Ltd' })
+      .expect(201);
+    const orgId = pOrg.body.id as string;
+
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${orgId}/business-profile`)
+      .set('Authorization', `Bearer ${partner.accessToken}`)
+      .send({
+        businessType: 'sole_trader',
+        businessTier: 'starter',
+        partnerSubmerchantKycPolicy: 'Ghana Card + TIN required',
+        acceptTermsVersion: 'v1.0',
+      })
+      .expect(200);
+
+    // Starter reseller checklist includes partner_agreement
+    const listRes = await request(app.getHttpServer())
+      .get('/v1/control/developers')
+      .set('Authorization', `Bearer ${risk.accessToken}`)
+      .expect(200);
+    expect(listRes.body.partners.some((p: { id: string }) => p.id === orgId)).toBe(true);
+
+    // Reject partner application
+    const rejRes = await request(app.getHttpServer())
+      .post(`/v1/control/partners/${orgId}/decision`)
+      .set('Authorization', `Bearer ${risk.accessToken}`)
+      .send({ decision: 'rejected', notes: 'Unsigned partner agreement' })
+      .expect(200);
+    expect(rejRes.body.kycStatus).toBe('rejected');
+
+    // Upload required docs + partner_agreement and approve
+    for (const docType of [
+      'ghana_card_front',
+      'ghana_card_back',
+      'selfie',
+      'tin_certificate',
+      'proof_of_address',
+      'partner_agreement',
+    ]) {
+      const id = await uploadDoc(partner.accessToken, orgId, docType);
+      await request(app.getHttpServer())
+        .post(`/v1/control/kyc-documents/${id}/decision`)
+        .set('Authorization', `Bearer ${risk.accessToken}`)
+        .send({ decision: 'approved' })
+        .expect(200);
+    }
+
+    const appRes = await request(app.getHttpServer())
+      .post(`/v1/control/partners/${orgId}/decision`)
+      .set('Authorization', `Bearer ${risk.accessToken}`)
+      .send({ decision: 'approved', notes: 'Partner approved' })
+      .expect(200);
+    expect(appRes.body.status).toBe('live');
+  });
+
+  it('merchant owner invites an existing developer; developer gets live keys only after business is approved', async () => {
+    const owner = await registerUser('inv-owner');
+    const dev = await registerUser('inv-dev');
+    const risk = await registerUser('inv-risk');
+    await pool.query(`UPDATE sika.users SET platform_role = 'risk_analyst' WHERE id = $1`, [risk.userId]);
+
+    await request(app.getHttpServer())
+      .post('/v1/organizations')
+      .set('Authorization', `Bearer ${dev.accessToken}`)
+      .send({ type: 'developer', displayName: 'Dev Agency' })
+      .expect(201);
+
+    const merchRes = await request(app.getHttpServer())
+      .post('/v1/organizations')
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ type: 'merchant', displayName: 'Osu Bakery' })
+      .expect(201);
+    const merchId = merchRes.body.id as string;
+
+    const invRes = await request(app.getHttpServer())
+      .post(`/v1/organizations/${merchId}/members/invite`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ email: dev.email, role: 'developer' })
+      .expect(201);
+
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/invites/${invRes.body.id}/accept`)
+      .set('Authorization', `Bearer ${dev.accessToken}`)
+      .send({})
+      .expect(200);
+
+    // Before business is live, developer CANNOT create live keys
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${merchId}/api-keys`)
+      .set('Authorization', `Bearer ${dev.accessToken}`)
+      .send({ name: 'Live Key', livemode: true })
+      .expect(403);
+
+    // Approve business to live
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${merchId}/business-profile`)
+      .set('Authorization', `Bearer ${owner.accessToken}`)
+      .send({ businessType: 'starter', businessTier: 'starter', acceptTermsVersion: 'v1.0' })
+      .expect(200);
+    for (const docType of [
+      'ghana_card_front',
+      'ghana_card_back',
+      'selfie',
+      'tin_certificate',
+      'proof_of_address',
+    ]) {
+      const id = await uploadDoc(owner.accessToken, merchId, docType);
+      await request(app.getHttpServer())
+        .post(`/v1/control/kyc-documents/${id}/decision`)
+        .set('Authorization', `Bearer ${risk.accessToken}`)
+        .send({ decision: 'approved' })
+        .expect(200);
+    }
+    await request(app.getHttpServer())
+      .post(`/v1/control/organizations/${merchId}/kyc-decision`)
+      .set('Authorization', `Bearer ${risk.accessToken}`)
+      .send({ decision: 'approved' })
+      .expect(200);
+
+    // Now developer CAN create live keys for the business
+    const liveKeyRes = await request(app.getHttpServer())
+      .post(`/v1/organizations/${merchId}/api-keys`)
+      .set('Authorization', `Bearer ${dev.accessToken}`)
+      .send({ name: 'Live Key', livemode: true })
+      .expect(201);
+    expect(liveKeyRes.body.secretKey).toMatch(/^sk_live_/);
+  });
+
   it('enforces developer go-live rules: developer cannot see balances, payouts, terms, or KYC; removing developer kills their keys', async () => {
     const dev = await registerUser('dev');
     const owner = await registerUser('bizowner');
@@ -125,14 +473,12 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
       .expect(201);
     const devOrgId = devOrgRes.body.id as string;
 
-    // Developer cannot submit KYC on a developer org
     await request(app.getHttpServer())
       .post(`/v1/organizations/${devOrgId}/submit-kyc`)
       .set('Authorization', `Bearer ${dev.accessToken}`)
       .send({})
       .expect(400);
 
-    // Developer clicks "Take this project live"
     const takeLive = await request(app.getHttpServer())
       .post('/v1/console/take-live')
       .set('Authorization', `Bearer ${dev.accessToken}`)
@@ -148,7 +494,6 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
     const merchantOrgId = takeLive.body.merchantOrgId as string;
     expect(takeLive.body.merchantStatus).toBe('invited');
 
-    // Developer has 'developer' role on merchantOrgId -> blocked from balances, dashboard, payouts, settlement accounts, business-profile/terms, submit-kyc
     await request(app.getHttpServer())
       .get(`/v1/organizations/${merchantOrgId}/balances`)
       .set('Authorization', `Bearer ${dev.accessToken}`)
@@ -182,7 +527,6 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
       .send({})
       .expect(403);
 
-    // Developer CAN create a test API key for that merchant org
     const keyRes = await request(app.getHttpServer())
       .post(`/v1/organizations/${merchantOrgId}/api-keys`)
       .set('Authorization', `Bearer ${dev.accessToken}`)
@@ -190,7 +534,6 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
       .expect(201);
     const keyId = keyRes.body.id as string;
 
-    // Owner removes developer -> keys created by developer are revoked immediately
     await request(app.getHttpServer())
       .delete(`/v1/organizations/${merchantOrgId}/members/${dev.userId}`)
       .set('Authorization', `Bearer ${owner.accessToken}`)
@@ -199,23 +542,24 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
     const keyCheck = await pool.query(`SELECT revoked_at FROM sika.api_keys WHERE id = $1`, [keyId]);
     expect(keyCheck.rows[0]!.revoked_at).not.toBeNull();
 
-    // Developer is immediately blocked on next request
     await request(app.getHttpServer())
       .get(`/v1/organizations/${merchantOrgId}/api-keys`)
       .set('Authorization', `Bearer ${dev.accessToken}`)
       .expect(403);
   });
 
-  it('enforces Sika Control permissions matrix across none, support, finance, risk_analyst, and super_admin', async () => {
+  it('enforces Sika Control permissions matrix across none, support, finance, risk_analyst, ops_admin, and super_admin', async () => {
     const merchant = await registerUser('merch');
     const supportUser = await registerUser('support');
     const financeUser = await registerUser('finance');
     const riskUser = await registerUser('risk');
+    const opsAdminUser = await registerUser('opsadmin');
     const superUser = await registerUser('super');
 
     await pool.query(`UPDATE sika.users SET platform_role = 'support' WHERE id = $1`, [supportUser.userId]);
     await pool.query(`UPDATE sika.users SET platform_role = 'finance' WHERE id = $1`, [financeUser.userId]);
     await pool.query(`UPDATE sika.users SET platform_role = 'risk_analyst' WHERE id = $1`, [riskUser.userId]);
+    await pool.query(`UPDATE sika.users SET platform_role = 'ops_admin' WHERE id = $1`, [opsAdminUser.userId]);
     await pool.query(`UPDATE sika.users SET platform_role = 'super_admin' WHERE id = $1`, [superUser.userId]);
 
     const mOrgRes = await request(app.getHttpServer())
@@ -229,20 +573,26 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
       .post(`/v1/organizations/${mOrgId}/business-profile`)
       .set('Authorization', `Bearer ${merchant.accessToken}`)
       .send({
-        businessType: 'limited_company',
-        businessTier: 'registered',
-        registrationNumber: `CS-CTRL-${Date.now()}`,
-        tin: 'C0012345678',
+        businessType: 'starter',
+        businessTier: 'starter',
         acceptTermsVersion: 'v1.0',
       })
       .expect(200);
 
-    // Checklist reflects registered limited_company items (includes form_3 & certificate_of_incorporation)
-    const checklistRes = await request(app.getHttpServer())
-      .get(`/v1/organizations/${mOrgId}/go-live-checklist`)
-      .set('Authorization', `Bearer ${merchant.accessToken}`)
-      .expect(200);
-    expect(checklistRes.body.items.some((i: { docType: string }) => i.docType === 'form_3')).toBe(true);
+    for (const docType of [
+      'ghana_card_front',
+      'ghana_card_back',
+      'selfie',
+      'tin_certificate',
+      'proof_of_address',
+    ]) {
+      const id = await uploadDoc(merchant.accessToken, mOrgId, docType);
+      await request(app.getHttpServer())
+        .post(`/v1/control/kyc-documents/${id}/decision`)
+        .set('Authorization', `Bearer ${riskUser.accessToken}`)
+        .send({ decision: 'approved' })
+        .expect(200);
+    }
 
     await request(app.getHttpServer())
       .post(`/v1/organizations/${mOrgId}/submit-kyc`)
@@ -250,13 +600,13 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
       .send({})
       .expect(200);
 
-    // Non-staff user refused from Control
+    // none refused
     await request(app.getHttpServer())
       .get('/v1/control/home')
       .set('Authorization', `Bearer ${merchant.accessToken}`)
       .expect(403);
 
-    // Support can read home & search (with masked PII), but CANNOT decide KYC or invite staff
+    // support reads home & search (masked PII) but refused KYC decision & suspend
     const supHome = await request(app.getHttpServer())
       .get('/v1/control/home?days=30')
       .set('Authorization', `Bearer ${supportUser.accessToken}`)
@@ -275,14 +625,14 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
       .send({ decision: 'approved' })
       .expect(403);
 
-    // Finance CANNOT decide KYC or invite staff
+    // finance refused KYC decision & suspend
     await request(app.getHttpServer())
       .post(`/v1/control/organizations/${mOrgId}/kyc-decision`)
       .set('Authorization', `Bearer ${financeUser.accessToken}`)
       .send({ decision: 'approved' })
       .expect(403);
 
-    // Risk analyst CAN approve KYC, moving org to live, but CANNOT invite staff
+    // risk_analyst approves KYC, refused staff/invite
     const approveRes = await request(app.getHttpServer())
       .post(`/v1/control/organizations/${mOrgId}/kyc-decision`)
       .set('Authorization', `Bearer ${riskUser.accessToken}`)
@@ -301,7 +651,29 @@ describe('Part 3: Account Types, Go-Live & Sika Control (integration)', () => {
       })
       .expect(403);
 
-    // Super admin CAN invite staff
+    // ops_admin can suspend/reactivate merchant, but refused staff/invite
+    await request(app.getHttpServer())
+      .post(`/v1/control/merchants/${mOrgId}/status`)
+      .set('Authorization', `Bearer ${opsAdminUser.accessToken}`)
+      .send({ status: 'suspended', reason: 'Risk review' })
+      .expect(200);
+    await request(app.getHttpServer())
+      .post(`/v1/control/merchants/${mOrgId}/status`)
+      .set('Authorization', `Bearer ${opsAdminUser.accessToken}`)
+      .send({ status: 'live', reason: 'Cleared' })
+      .expect(200);
+    await request(app.getHttpServer())
+      .post('/v1/control/staff/invite')
+      .set('Authorization', `Bearer ${opsAdminUser.accessToken}`)
+      .send({
+        fullName: 'New Analyst',
+        email: `na2-${Date.now()}@sika.gh`,
+        phone: '0244999887',
+        role: 'support',
+      })
+      .expect(403);
+
+    // super_admin can invite staff
     const inviteRes = await request(app.getHttpServer())
       .post('/v1/control/staff/invite')
       .set('Authorization', `Bearer ${superUser.accessToken}`)

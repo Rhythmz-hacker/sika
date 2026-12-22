@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { AdinkraDiamond, KenteStripe, TestModeBanner } from '@sika/ui';
 import { DashboardProvider, useDashboard } from '@/components/dashboard-context';
 import { bffFetch } from '@/lib/browser-api';
@@ -21,15 +21,23 @@ const NAV_ITEMS = [
 function DashboardShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { org, livemode, setLivemode, loading } = useDashboard();
+  const { orgs, org, selectOrg, livemode, setLivemode, loading } = useDashboard();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const isDevOnly = Boolean(org && (org.type === 'developer' || org.memberRole === 'developer'));
+
+  useEffect(() => {
+    if (!loading && isDevOnly && org) {
+      router.replace(`/console?orgId=${encodeURIComponent(org.id)}`);
+    }
+  }, [loading, isDevOnly, org, router]);
 
   async function handleLogout() {
     await bffFetch('/api/auth/logout', { method: 'POST' });
     router.replace('/login?reason=signed_out');
   }
 
-  if (loading || !org) {
+  if (loading || !org || isDevOnly) {
     return <div className="min-h-screen" style={{ backgroundColor: '#F3EBDD' }} />;
   }
 
@@ -68,15 +76,29 @@ function DashboardShell({ children }: { children: ReactNode }) {
         </div>
 
         <div className="flex items-center gap-3">
-          {org?.type === 'developer' || org?.memberRole === 'developer' ? (
-            <Link
-              href="/console"
-              className="min-h-[44px] px-3 rounded-xl text-xs font-bold border flex items-center"
-              style={{ borderColor: '#CBBCA2', color: '#23305C' }}
+          {orgs.length > 1 && (
+            <select
+              aria-label="Switch account"
+              value={org.id}
+              onChange={(e) => {
+                const chosen = orgs.find((o) => o.id === e.target.value);
+                if (!chosen) return;
+                if (chosen.type === 'developer' || chosen.memberRole === 'developer') {
+                  router.push(`/console?orgId=${encodeURIComponent(chosen.id)}`);
+                } else {
+                  selectOrg(chosen.id);
+                }
+              }}
+              className="min-h-[44px] px-3 rounded-xl border bg-white text-xs font-semibold"
+              style={{ borderColor: '#DDD2BE' }}
             >
-              Developer Console
-            </Link>
-          ) : null}
+              {orgs.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.displayName} ({o.type ?? 'merchant'})
+                </option>
+              ))}
+            </select>
+          )}
           {org?.status === 'live' && (
             <button
               type="button"

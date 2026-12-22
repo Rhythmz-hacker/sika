@@ -16,6 +16,7 @@ export interface OrgItem {
 interface DashboardCtxValue {
   orgs: OrgItem[];
   org: OrgItem | null;
+  selectOrg: (orgId: string) => void;
   livemode: boolean;
   setLivemode: (live: boolean) => void;
   loading: boolean;
@@ -27,6 +28,7 @@ const DashboardCtx = createContext<DashboardCtxValue | null>(null);
 export function DashboardProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
   const [orgs, setOrgs] = useState<OrgItem[]>([]);
+  const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
   const [livemode, setLivemode] = useState(false);
   const [loading, setLoading] = useState(true);
 
@@ -40,6 +42,13 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       }
       if (res.ok && Array.isArray(res.data)) {
         setOrgs(res.data);
+        const paramId =
+          typeof window !== 'undefined'
+            ? new URLSearchParams(window.location.search).get('orgId')
+            : null;
+        if (paramId && res.data.some((o) => o.id === paramId)) {
+          setSelectedOrgId(paramId);
+        }
       }
     } finally {
       setLoading(false);
@@ -68,13 +77,16 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const org = orgs[0] ?? null;
+  const defaultOrg =
+    orgs.find((o) => o.type !== 'developer' && o.memberRole !== 'developer') ?? orgs[0] ?? null;
+  const org = (selectedOrgId ? orgs.find((o) => o.id === selectedOrgId) : null) ?? defaultOrg;
 
   return (
     <DashboardCtx.Provider
       value={{
         orgs,
         org,
+        selectOrg: setSelectedOrgId,
         livemode: org?.status === 'live' ? livemode : false,
         setLivemode,
         loading,

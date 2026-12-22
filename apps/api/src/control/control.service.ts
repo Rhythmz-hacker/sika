@@ -8,6 +8,7 @@ import type pg from 'pg';
 import { LedgerService, withTransaction } from '@sika/ledger';
 import { normalizeGhanaPhone } from '@sika/shared';
 import { PG_POOL } from '../database/database.module.js';
+import { getChecklistForBusiness } from '../organizations/go-live.js';
 import { StorageService } from '../storage/storage.service.js';
 
 function maskPhone(phone: string | null): string | null {
@@ -439,10 +440,35 @@ export class ControlService {
       }
 
       const bpRes = await client.query(
-        `SELECT kyc_status FROM sika.business_profiles WHERE organization_id = $1 FOR UPDATE`,
+        `SELECT kyc_status, business_tier, business_type FROM sika.business_profiles WHERE organization_id = $1 FOR UPDATE`,
         [orgId],
       );
       if (bpRes.rowCount === 0) throw new BadRequestException('Organization has no business profile');
+      const bp = bpRes.rows[0]!;
+
+      if (input.decision === 'approved') {
+        const checklist = getChecklistForBusiness(
+          org.type as string,
+          bp.business_tier as string,
+          bp.business_type as string,
+        );
+        const docsRes = await client.query(
+          `SELECT DISTINCT ON (doc_type) doc_type, status
+           FROM sika.kyc_documents
+           WHERE organization_id = $1
+           ORDER BY doc_type, uploaded_at DESC`,
+          [orgId],
+        );
+        const statusByType = new Map(docsRes.rows.map((d) => [d.doc_type as string, d.status as string]));
+        const unapproved = checklist
+          .filter((item) => item.required && statusByType.get(item.docType) !== 'approved')
+          .map((item) => item.docType);
+        if (unapproved.length > 0) {
+          throw new BadRequestException(
+            `All required KYC documents must be approved before going live: ${unapproved.join(', ')}`,
+          );
+        }
+      }
 
       const nextOrgStatus = input.decision === 'approved' ? 'live' : 'test_only';
 
@@ -665,6 +691,50 @@ export class ControlService {
       );
 
       return { userId, email, phone, role: input.role };
+    });
+  }
+
+  async sendExpiringDocumentReminders() {
+    return withTransaction(this.pool, async (client) => {
+      const res = await client.query(
+        `SELECT kd.id, kd.organization_id, kd.doc_type, kd.expires_at,
+                o.display_name, o.support_email, o.support_phone
+         FROM sika.kyc_documents kd
+         JOIN sika.organizations o ON o.id = kd.organization_id
+         WHERE kd.status = 'approved'
+           AND kd.expires_at IS NOT NULL
+           AND kd.expires_at <= now() + interval '30 days'
+           AND kd.expiry_reminded_at IS NULL
+         FOR UPDATE OF kd`,
+      );
+
+      for (const row of res.rows) {
+        const recipient = (row.support_email as string | null) ?? (row.support_phone as string | null) ?? row.organization_id;
+        const channel = row.support_email ? 'email' : 'sms';
+        await client.query(
+          `INSERT INTO sika.notifications (organization_id, channel, destination, template, variables, status)
+           VALUES ($1, $2::sika.notify_channel, $3, 'kyc_document_expiring', $4::jsonb, 'queued')`,
+          [
+            row.organization_id,
+            channel,
+            recipient,
+            JSON.stringify({
+              docType: row.doc_type,
+              displayName: row.display_name,
+              expiresAt: new Date(row.expires_at as string).toISOString().slice(0, 10),
+            }),
+          ],
+        );
+        await client.query(
+          `UPDATE sika.kyc_documents SET expiry_reminded_at = now() WHERE id = $1`,
+          [row.id],
+        );
+      }
+
+      return {
+        remindedCount: res.rowCount ?? 0,
+        documentIds: res.rows.map((r) => r.id as string),
+      };
     });
   }
 }

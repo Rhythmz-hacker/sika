@@ -40,9 +40,9 @@ test.describe('Part 3: /console, /control & middleware E2E', () => {
     await page.waitForURL('**/console');
     await expect(page.getByText('SIKA DEVELOPER CONSOLE')).toBeVisible();
 
-    // Non-staff developer trying to open /control is redirected away by middleware
+    // Non-staff developer trying to open /control is redirected away by middleware -> /dashboard -> /console
     await page.goto('/control');
-    await page.waitForURL('**/dashboard');
+    await page.waitForURL('**/console**');
     await expect(page.getByText('Command Centre')).not.toBeVisible();
   });
 
@@ -59,6 +59,7 @@ test.describe('Part 3: /console, /control & middleware E2E', () => {
     await page.getByRole('button', { name: 'Open Developer Console' }).click();
 
     await page.waitForURL('**/console');
+    await expect(page.getByText(`Sandbox Apps (PayApp ${tag})`)).toBeVisible();
     await page.getByPlaceholder('App name (e.g. Checkout Web)').fill(`Checkout ${tag}`);
     await page.getByRole('button', { name: 'Create App' }).click();
     await expect(page.getByText('Sandbox app created.')).toBeVisible();
@@ -123,5 +124,55 @@ test.describe('Part 3: /console, /control & middleware E2E', () => {
 
     await page.getByRole('button', { name: /Developers & Partners/ }).click();
     await expect(page.getByRole('heading', { name: 'Developers & Partners' })).toBeVisible();
+  });
+
+  test('4. account switcher switches between merchant and developer consoles, and developer-only login never sees merchant pages', async ({
+    page,
+  }) => {
+    const tag = uniqueTag();
+    const email = `switcher-${tag}@sika.gh`;
+    const phone = `024${tag.slice(-7)}`;
+    const password = 'StrongPassword123!';
+
+    // 1. Developer-only user signs up -> lands on /console, and visiting /dashboard redirects back to /console
+    await page.goto('/developers/signup');
+    await page.getByLabel('Your full name').fill(`Switch ${tag}`);
+    await page.getByLabel('Project or studio name').fill(`DevOrg ${tag}`);
+    await page.getByLabel('Email').fill(email);
+    await page.getByLabel('Ghana phone number').fill(phone);
+    await page.getByLabel('Password (10+ characters)').fill(password);
+    await page.getByRole('button', { name: 'Open Developer Console' }).click();
+    await page.waitForURL('**/console');
+
+    await page.goto('/dashboard');
+    await page.waitForURL('**/console**');
+    await expect(page.getByText('SIKA DEVELOPER CONSOLE')).toBeVisible();
+    await expect(page.getByText('Available Balance')).not.toBeVisible();
+
+    // 2. Create a merchant organization via the same logged-in session using the BFF
+    const csrfRes = await page.request.get('/api/auth/csrf');
+    const { csrfToken } = (await csrfRes.json()) as { csrfToken: string };
+    const createMerchRes = await page.request.post('/api/proxy/organizations', {
+      headers: { 'X-CSRF-Token': csrfToken },
+      data: { type: 'merchant', displayName: `MerchOrg ${tag}` },
+    });
+    expect(createMerchRes.status()).toBe(201);
+    const merchOrg = (await createMerchRes.json()) as { id: string };
+
+    // Reload /console -> Account Switcher lists both DevOrg and MerchOrg
+    await page.reload();
+    const switcher = page.getByLabel('Switch account');
+    await expect(switcher).toBeVisible();
+    await switcher.selectOption(merchOrg.id);
+    await page.waitForURL('**/dashboard**');
+    await expect(page.getByText('Available Balance')).toBeVisible();
+
+    // Switch back to DevOrg from /dashboard's Account Switcher -> lands on /console
+    const dashSwitcher = page.getByLabel('Switch account');
+    const devOption = await dashSwitcher.locator('option', { hasText: `DevOrg ${tag}` }).getAttribute('value');
+    expect(devOption).toBeTruthy();
+    await dashSwitcher.selectOption(devOption!);
+    await page.waitForURL('**/console**');
+    await expect(page.getByText('SIKA DEVELOPER CONSOLE')).toBeVisible();
   });
 });

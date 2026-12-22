@@ -120,6 +120,13 @@ export class ControlController {
     return this.control.decideOrganizationKyc(orgId, user.userId, body);
   }
 
+  @Post('kyc-documents/check-expiring')
+  @HttpCode(200)
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  checkExpiringDocs() {
+    return this.control.sendExpiringDocumentReminders();
+  }
+
   @Post('staff/invite')
   @RequirePlatformRoles('super_admin')
   inviteStaff(

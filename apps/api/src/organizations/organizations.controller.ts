@@ -170,6 +170,12 @@ export class OrganizationsController {
     return this.orgsService.submitForKycReview(orgId, user.userId);
   }
 
+  @Post('organizations/invites/:inviteId/accept')
+  @HttpCode(200)
+  acceptInvite(@CurrentUser() user: AuthenticatedUser, @Param('inviteId') inviteId: string) {
+    return this.orgsService.acceptInvite(user.userId, inviteId);
+  }
+
   @Get('organizations/:orgId/balances')
   @UseGuards(OrgMemberGuard)
   @RequireOrgRoles('owner', 'admin', 'finance', 'support', 'viewer')

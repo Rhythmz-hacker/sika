@@ -595,6 +595,21 @@ export class OrganizationsService {
         }
       }
 
+      const dupGhanaCard = await client.query(
+        `SELECT om2.organization_id
+         FROM sika.organization_members om1
+         JOIN sika.users u ON u.id = om1.user_id
+         JOIN sika.organization_members om2 ON om2.user_id = om1.user_id AND om2.organization_id <> om1.organization_id
+         WHERE om1.organization_id = $1 AND om1.removed_at IS NULL AND om2.removed_at IS NULL
+           AND u.ghana_card_hash IS NOT NULL
+         LIMIT 1`,
+        [orgId],
+      );
+      if ((dupGhanaCard.rowCount ?? 0) > 0) {
+        duplicateFlagged = true;
+        notes.push('Owner Ghana Card is linked to another organization');
+      }
+
       await client.query(
         `UPDATE business_profiles
          SET kyc_status = 'in_review',
@@ -621,6 +636,74 @@ export class OrganizationsService {
       );
 
       return { status: 'in_review', nameMatchFlagged, duplicateFlagged };
+    });
+  }
+
+  async acceptInvite(userId: string, inviteId: string) {
+    return withTransaction(this.pool, async (client) => {
+      const userRes = await client.query(
+        `SELECT id, email, phone_e164 FROM sika.users WHERE id = $1`,
+        [userId],
+      );
+      if (userRes.rowCount === 0) throw new NotFoundException('User not found');
+      const user = userRes.rows[0]!;
+
+      const invRes = await client.query(
+        `SELECT oi.*, o.status AS org_status
+         FROM sika.organization_invites oi
+         JOIN sika.organizations o ON o.id = oi.organization_id
+         WHERE oi.id = $1 AND oi.accepted_at IS NULL AND oi.expires_at > now()
+         FOR UPDATE OF oi`,
+        [inviteId],
+      );
+      if (invRes.rowCount === 0) {
+        throw new NotFoundException('Invite not found or expired');
+      }
+      const inv = invRes.rows[0]!;
+
+      const emailMatch =
+        inv.email && user.email && (inv.email as string).toLowerCase() === (user.email as string).toLowerCase();
+      const phoneMatch =
+        inv.phone_e164 && user.phone_e164 && inv.phone_e164 === user.phone_e164;
+      if (!emailMatch && !phoneMatch) {
+        throw new BadRequestException('This invitation belongs to a different user');
+      }
+
+      await client.query(
+        `INSERT INTO sika.organization_members (organization_id, user_id, role, invited_by)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (organization_id, user_id) DO UPDATE SET role = EXCLUDED.role, removed_at = NULL`,
+        [inv.organization_id, userId, inv.role, inv.invited_by],
+      );
+      await client.query(
+        `UPDATE sika.organization_invites SET accepted_at = now() WHERE id = $1`,
+        [inviteId],
+      );
+
+      if (inv.role === 'developer') {
+        const devOrgRes = await client.query(
+          `SELECT o.id FROM sika.organizations o
+           JOIN sika.organization_members om ON om.organization_id = o.id
+           WHERE om.user_id = $1 AND om.removed_at IS NULL AND o.type = 'developer'
+           LIMIT 1`,
+          [userId],
+        );
+        if ((devOrgRes.rowCount ?? 0) > 0) {
+          const linkStatus = inv.org_status === 'live' ? 'active' : 'pending_kyc';
+          await client.query(
+            `INSERT INTO sika.developer_merchant_links (developer_org_id, merchant_org_id, status, created_by)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (developer_org_id, merchant_org_id) DO UPDATE SET status = EXCLUDED.status, updated_at = now()`,
+            [devOrgRes.rows[0]!.id, inv.organization_id, linkStatus, inv.invited_by],
+          );
+        }
+      }
+
+      return {
+        organizationId: inv.organization_id as string,
+        role: inv.role as string,
+        accepted: true,
+      };
     });
   }
 

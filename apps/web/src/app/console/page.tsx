@@ -64,6 +64,7 @@ interface ApiKeyItem {
 export default function DeveloperConsolePage() {
   const router = useRouter();
   const [data, setData] = useState<ConsoleOverview | null>(null);
+  const [allOrgs, setAllOrgs] = useState<Array<{ id: string; type: string; displayName: string; memberRole: string }>>([]);
   const [selectedOrgId, setSelectedOrgId] = useState<string>('');
   const [tab, setTab] = useState<'overview' | 'keys' | 'simulator' | 'logs' | 'go-live'>('overview');
   const [keys, setKeys] = useState<ApiKeyItem[]>([]);
@@ -92,7 +93,13 @@ export default function DeveloperConsolePage() {
 
   async function load(orgId?: string) {
     const qs = orgId ? `?orgId=${encodeURIComponent(orgId)}` : '';
-    const res = await bffFetch<ConsoleOverview>(`/api/proxy/console/overview${qs}`);
+    const [res, orgsRes] = await Promise.all([
+      bffFetch<ConsoleOverview>(`/api/proxy/console/overview${qs}`),
+      bffFetch<Array<{ id: string; type: string; displayName: string; memberRole: string }>>('/api/proxy/organizations'),
+    ]);
+    if (orgsRes.ok && Array.isArray(orgsRes.data)) {
+      setAllOrgs(orgsRes.data);
+    }
     if (res.ok) {
       setData(res.data);
       if (res.data.activeOrganization) {
@@ -226,17 +233,27 @@ export default function DeveloperConsolePage() {
             <AdinkraDiamond size={20} />
             <span>Sika Console</span>
           </Link>
-          {data && data.organizations.length > 0 && (
+          {(allOrgs.length > 0 || (data && data.organizations.length > 0)) && (
             <select
               aria-label="Switch account"
               value={selectedOrgId}
-              onChange={(e) => load(e.target.value)}
+              onChange={(e) => {
+                const chosen = allOrgs.find((o) => o.id === e.target.value);
+                if (chosen && chosen.type !== 'developer' && chosen.memberRole !== 'developer') {
+                  router.push(`/dashboard?orgId=${encodeURIComponent(chosen.id)}`);
+                  return;
+                }
+                void load(e.target.value);
+              }}
               className="min-h-[44px] px-3 rounded-xl border bg-white text-sm font-semibold"
               style={{ borderColor: '#DDD2BE' }}
             >
-              {data.organizations.map((o) => (
+              {(allOrgs.length > 0
+                ? allOrgs.map((o) => ({ id: o.id, label: `${o.displayName} (${o.type})` }))
+                : data!.organizations.map((o) => ({ id: o.id, label: `${o.display_name} (${o.type})` }))
+              ).map((o) => (
                 <option key={o.id} value={o.id}>
-                  {o.display_name} ({o.type})
+                  {o.label}
                 </option>
               ))}
             </select>
