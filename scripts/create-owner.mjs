@@ -37,7 +37,10 @@ export async function createControlOwner(
   const tempPassword = input.password ?? randomBytes(18).toString('base64url');
   let passwordHash = input.passwordHash;
   if (!passwordHash) {
-    const { default: argon2 } = await import('argon2');
+    const argon2Mod = await import('argon2').catch(
+      () => import('../apps/api/node_modules/argon2/argon2.cjs'),
+    );
+    const argon2 = argon2Mod.default ?? argon2Mod;
     passwordHash = await argon2.hash(tempPassword, { type: argon2.argon2id });
   }
 
