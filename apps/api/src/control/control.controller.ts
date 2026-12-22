@@ -122,7 +122,7 @@ export class ControlController {
 
   @Post('kyc-documents/check-expiring')
   @HttpCode(200)
-  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  @RequirePlatformRoles('super_admin')
   checkExpiringDocs() {
     return this.control.sendExpiringDocumentReminders();
   }

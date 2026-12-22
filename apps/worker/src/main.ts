@@ -3,6 +3,7 @@ import { Redis } from 'ioredis';
 import { createPool } from '@sika/ledger';
 import pg from 'pg';
 import {
+  DAILY_KYC_EXPIRY_SCHEDULE,
   DAILY_POOL_CHECK_SCHEDULE,
   DAILY_SUSU_DUE_SCHEDULE,
   WorkerService,
@@ -46,6 +47,11 @@ async function bootstrap() {
     DAILY_SUSU_DUE_SCHEDULE,
     { name: 'susu-due-cycles' },
   );
+  await queue.upsertJobScheduler(
+    'kyc-expiry-reminders',
+    DAILY_KYC_EXPIRY_SCHEDULE,
+    { name: 'kyc-expiry-reminders' },
+  );
   if (migrationPool) {
     await queue.upsertJobScheduler(
       'monthly-partitions',
@@ -72,6 +78,8 @@ async function bootstrap() {
           return service.runDailyPoolCheck();
         case 'susu-due-cycles':
           return service.processSusuDueCycles();
+        case 'kyc-expiry-reminders':
+          return service.checkExpiringKycDocuments();
         case 'monthly-partitions':
           return service.ensureMonthlyPartitions();
         default:

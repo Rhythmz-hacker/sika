@@ -30,6 +30,11 @@ export const DAILY_SUSU_DUE_SCHEDULE = {
   tz: 'Africa/Accra',
 } as const;
 
+export const DAILY_KYC_EXPIRY_SCHEDULE = {
+  pattern: '0 8 * * *',
+  tz: 'Africa/Accra',
+} as const;
+
 export type WebhookTransport = (
   target: ValidatedWebhookTarget,
   body: string,
@@ -768,6 +773,57 @@ export class WorkerService {
       }
 
       return { remindersSent, cyclesPaidOut, owedRecorded, graceDays };
+    });
+  }
+
+  /**
+   * Daily Africa/Accra job: finds approved KYC documents expiring within 30 days
+   * that haven't been reminded yet, queues a notification, and sets expiry_reminded_at.
+   */
+  async checkExpiringKycDocuments(): Promise<{ remindedCount: number; documentIds: string[] }> {
+    return withTransaction(this.appPool, async (client) => {
+      const res = await client.query(
+        `SELECT kd.id, kd.organization_id, kd.doc_type, kd.expires_at,
+                o.display_name, o.support_email, o.support_phone
+         FROM sika.kyc_documents kd
+         JOIN sika.organizations o ON o.id = kd.organization_id
+         WHERE kd.status = 'approved'
+           AND kd.expires_at IS NOT NULL
+           AND kd.expires_at <= now() + interval '30 days'
+           AND kd.expiry_reminded_at IS NULL
+         FOR UPDATE OF kd`,
+      );
+
+      for (const row of res.rows) {
+        const recipient =
+          (row.support_email as string | null) ??
+          (row.support_phone as string | null) ??
+          (row.organization_id as string);
+        const channel = row.support_email ? 'email' : 'sms';
+        await client.query(
+          `INSERT INTO sika.notifications (organization_id, channel, destination, template, variables, status)
+           VALUES ($1, $2::sika.notify_channel, $3, 'kyc_document_expiring', $4::jsonb, 'queued')`,
+          [
+            row.organization_id,
+            channel,
+            recipient,
+            JSON.stringify({
+              docType: row.doc_type,
+              displayName: row.display_name,
+              expiresAt: new Date(row.expires_at as string).toISOString().slice(0, 10),
+            }),
+          ],
+        );
+        await client.query(
+          `UPDATE sika.kyc_documents SET expiry_reminded_at = now() WHERE id = $1`,
+          [row.id],
+        );
+      }
+
+      return {
+        remindedCount: res.rowCount ?? 0,
+        documentIds: res.rows.map((r) => r.id as string),
+      };
     });
   }
 }

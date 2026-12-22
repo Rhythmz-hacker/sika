@@ -4,7 +4,12 @@ import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createPool, LedgerService, withTransaction } from '@sika/ledger';
 import { encryptField, verifyHmacSha256 } from '@sika/shared';
-import { DAILY_POOL_CHECK_SCHEDULE, WorkerService, type WebhookTransport } from '../worker.service.js';
+import {
+  DAILY_KYC_EXPIRY_SCHEDULE,
+  DAILY_POOL_CHECK_SCHEDULE,
+  WorkerService,
+  type WebhookTransport,
+} from '../worker.service.js';
 
 const APP_DB_URL =
   process.env.DATABASE_URL ?? 'postgresql://sika_app:sika_app_dev_password@localhost:5432/sika';
@@ -400,5 +405,43 @@ describe('WorkerService (Phase 6 integration)', () => {
       [snap.snapshotId],
     );
     expect(row.rows[0]!.bank_balance_minor).toBe('123');
+  });
+
+  it('checkExpiringKycDocuments schedules daily in Africa/Accra and sends 30-day expiry reminders once', async () => {
+    expect(DAILY_KYC_EXPIRY_SCHEDULE).toEqual({ pattern: '0 8 * * *', tz: 'Africa/Accra' });
+
+    const orgRes = await appPool.query(
+      `INSERT INTO sika.organizations (public_id, type, display_name, support_email)
+       VALUES ($1, 'merchant', 'Expiry Test Shop', 'expiry@sika.gh')
+       RETURNING id`,
+      [`MID-EXP-${Date.now()}`],
+    );
+    const orgId = orgRes.rows[0]!.id as string;
+
+    const expiringDoc = await appPool.query(
+      `INSERT INTO sika.kyc_documents (organization_id, doc_type, storage_key, sha256, status, expires_at)
+       VALUES ($1, 'ghana_card_front', 'kyc/exp-1.pdf', 'abc', 'approved', now() + interval '12 days')
+       RETURNING id`,
+      [orgId],
+    );
+    const farDoc = await appPool.query(
+      `INSERT INTO sika.kyc_documents (organization_id, doc_type, storage_key, sha256, status, expires_at)
+       VALUES ($1, 'tin_certificate', 'kyc/far-1.pdf', 'def', 'approved', now() + interval '90 days')
+       RETURNING id`,
+      [orgId],
+    );
+
+    const run1 = await worker.checkExpiringKycDocuments();
+    expect(run1.documentIds).toContain(expiringDoc.rows[0]!.id);
+    expect(run1.documentIds).not.toContain(farDoc.rows[0]!.id);
+
+    const notif = await appPool.query(
+      `SELECT template FROM sika.notifications WHERE organization_id = $1 AND template = 'kyc_document_expiring'`,
+      [orgId],
+    );
+    expect(notif.rowCount).toBe(1);
+
+    const run2 = await worker.checkExpiringKycDocuments();
+    expect(run2.documentIds).not.toContain(expiringDoc.rows[0]!.id);
   });
 });
