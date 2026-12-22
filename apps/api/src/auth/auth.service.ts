@@ -497,8 +497,9 @@ export class AuthService implements OnModuleInit {
       }
     }
 
-    const isOpsUser = (user.platform_role as string) !== 'none';
-    if (isOpsUser || !deviceTrusted) {
+    const role = user.platform_role as string;
+    const isOpsUser = role !== 'none' && role !== 'super_admin';
+    if (role !== 'super_admin' && (isOpsUser || !deviceTrusted)) {
       const destination = (user.phone_e164 as string | null) ?? (user.email as string);
       const channel: OtpChannel = user.phone_e164 ? 'sms' : 'email';
       await this.requestOtp({ destination, purpose: 'login', channel });

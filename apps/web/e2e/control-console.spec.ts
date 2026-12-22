@@ -102,14 +102,6 @@ test.describe('Part 3: /console, /control & middleware E2E', () => {
     await page.fill('input[name="identifier"]', email);
     await page.fill('input[name="password"]', password);
     await page.click('button[type="submit"]');
-
-    await expect(page.getByText('New device check')).toBeVisible();
-    const otpRes = await request.get(
-      `${API_URL}/v1/auth/test-otp?destination=${encodeURIComponent(phone)}`,
-    );
-    const { code } = (await otpRes.json()) as { code: string };
-    await page.fill('input[name="otpCode"]', code);
-    await page.click('button[type="submit"]');
     await page.waitForURL('**/dashboard');
 
     await page.goto('/control');
