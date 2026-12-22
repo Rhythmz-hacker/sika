@@ -21,8 +21,13 @@ export class DashboardController {
   constructor(@Inject(DashboardService) private readonly dashboard: DashboardService) {}
 
   @Get('dashboard')
-  getSummary(@Param('orgId') orgId: string, @Query('livemode') livemode?: string) {
-    return this.dashboard.getSummary(orgId, livemode === 'true');
+  getSummary(
+    @Param('orgId') orgId: string,
+    @Query('livemode') livemode?: string,
+    @Query('days') days?: string,
+  ) {
+    const parsedDays = days === '7' ? 7 : days === '90' ? 90 : 30;
+    return this.dashboard.getSummary(orgId, livemode === 'true', parsedDays);
   }
 
   @Get('payments')

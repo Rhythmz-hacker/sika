@@ -360,4 +360,55 @@ test.describe('Sika Merchant Web E2E', () => {
       await ctx2.close();
     }
   });
+
+  test('8. merchant dashboard renders all 5 plain-language charts with test data, 7/30/90 toggle, and accessible table view', async ({
+    page,
+    request,
+  }) => {
+    const tag = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
+    const creds = await createMerchantViaApi(request, tag);
+
+    const keyRes = await request.post(`${API_URL}/v1/organizations/${creds.orgId}/api-keys`, {
+      headers: { Authorization: `Bearer ${creds.accessToken}` },
+      data: { label: 'Charts Test Key', livemode: false },
+    });
+    expect(keyRes.status()).toBe(201);
+    const { secretKey } = (await keyRes.json()) as { secretKey: string };
+
+    // Create 1 succeeded test payment so charts have real data
+    const payRes = await request.post(`${API_URL}/v1/payments`, {
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        'Idempotency-Key': `charts-pay-${tag}`,
+      },
+      data: {
+        amountMinor: 15000,
+        currency: 'GHS',
+        rail: 'mtn_momo',
+        payerPhone: '0244123456',
+      },
+    });
+    expect(payRes.status()).toBe(201);
+    const payment = (await payRes.json()) as { reference: string; providerReference: string };
+    const cbBody = { providerReference: payment.providerReference, status: 'succeeded', amountMinor: 15000 };
+    const cbSig = createHmac('sha256', SANDBOX_SECRET).update(JSON.stringify(cbBody)).digest('hex');
+    await request.post(`${API_URL}/v1/callbacks/sandbox_aggregator`, {
+      headers: { 'Content-Type': 'application/json', 'x-sika-sandbox-signature': cbSig },
+      data: cbBody,
+    });
+
+    await signInInBrowser(page, request, creds);
+    await expect(page.getByTestId('chart-money-in-out')).toBeVisible();
+    await expect(page.getByTestId('chart-network-mix')).toBeVisible();
+    await expect(page.getByTestId('chart-success-rate')).toBeVisible();
+    await expect(page.getByTestId('chart-payouts')).toBeVisible();
+    await expect(page.getByTestId('chart-busiest-hours')).toBeVisible();
+    await expect(page.getByText(/100 of every 100 payments went through/)).toBeVisible();
+
+    // Switch date range to 7 days & toggle Table view on first chart
+    await page.getByRole('button', { name: '7 days' }).click();
+    await page.getByTestId('chart-money-in-out').getByRole('button', { name: 'Table view' }).click();
+    await expect(page.getByTestId('chart-money-in-out').locator('table')).toBeVisible();
+    await expectNoSeriousA11yIssues(page);
+  });
 });

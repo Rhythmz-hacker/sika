@@ -18,7 +18,7 @@ export class DashboardService {
     @Inject(LedgerService) private readonly ledger: LedgerService,
   ) {}
 
-  async getSummary(orgId: string, livemode: boolean) {
+  async getSummary(orgId: string, livemode: boolean, days: 7 | 30 | 90 = 30) {
     const balances = await withTransaction(this.pool, async (client) => {
       const out: Record<string, { balanceMinor: string; heldMinor: string; availableMinor: string }> = {};
       for (const purpose of ['available', 'pending', 'reserve'] as const) {
@@ -87,6 +87,137 @@ export class DashboardService {
       [orgId, livemode],
     );
 
+    // Chart 1: Money in vs money out per day (7 / 30 / 90 days)
+    const moneyInOutRes = await this.pool.query(
+      `WITH days AS (
+         SELECT generate_series(
+           (date_trunc('day', now() AT TIME ZONE 'Africa/Accra') - make_interval(days => $3 - 1))::date,
+           (now() AT TIME ZONE 'Africa/Accra')::date,
+           interval '1 day'
+         )::date AS d
+       ),
+       inflow AS (
+         SELECT (created_at AT TIME ZONE 'Africa/Accra')::date AS d,
+                COALESCE(SUM(net_minor), 0)::bigint AS in_minor
+         FROM sika.payments
+         WHERE organization_id = $1 AND livemode = $2 AND status = 'succeeded'
+           AND created_at >= (date_trunc('day', now() AT TIME ZONE 'Africa/Accra') - make_interval(days => $3 - 1)) AT TIME ZONE 'Africa/Accra'
+         GROUP BY 1
+       ),
+       outflow_payouts AS (
+         SELECT (created_at AT TIME ZONE 'Africa/Accra')::date AS d,
+                COALESCE(SUM(amount_minor), 0)::bigint AS out_minor
+         FROM sika.payouts
+         WHERE organization_id = $1 AND $2 = true AND status = 'paid'
+           AND created_at >= (date_trunc('day', now() AT TIME ZONE 'Africa/Accra') - make_interval(days => $3 - 1)) AT TIME ZONE 'Africa/Accra'
+         GROUP BY 1
+       ),
+       outflow_refunds AS (
+         SELECT (r.created_at AT TIME ZONE 'Africa/Accra')::date AS d,
+                COALESCE(SUM(r.amount_minor), 0)::bigint AS ref_minor
+         FROM sika.refunds r
+         JOIN sika.payments p ON p.id = r.payment_id
+         WHERE p.organization_id = $1 AND p.livemode = $2 AND r.status = 'succeeded'
+           AND r.created_at >= (date_trunc('day', now() AT TIME ZONE 'Africa/Accra') - make_interval(days => $3 - 1)) AT TIME ZONE 'Africa/Accra'
+         GROUP BY 1
+       )
+       SELECT to_char(days.d, 'YYYY-MM-DD') AS day,
+              COALESCE(inflow.in_minor, 0)::text AS money_in_minor,
+              (COALESCE(outflow_payouts.out_minor, 0) + COALESCE(outflow_refunds.ref_minor, 0))::text AS money_out_minor
+       FROM days
+       LEFT JOIN inflow ON inflow.d = days.d
+       LEFT JOIN outflow_payouts ON outflow_payouts.d = days.d
+       LEFT JOIN outflow_refunds ON outflow_refunds.d = days.d
+       ORDER BY days.d ASC`,
+      [orgId, livemode, days],
+    );
+
+    // Chart 2: Payments by network (MTN, Telecel, AT, Cards)
+    const networkMixRes = await this.pool.query(
+      `SELECT
+         CASE
+           WHEN rail IN ('card_visa', 'card_mastercard') THEN 'cards'
+           ELSE rail::text
+         END AS bucket,
+         COUNT(*)::int AS count,
+         COALESCE(SUM(amount_minor) FILTER (WHERE status = 'succeeded'), 0)::bigint AS volume_minor
+       FROM sika.payments
+       WHERE organization_id = $1 AND livemode = $2
+         AND created_at >= (date_trunc('day', now() AT TIME ZONE 'Africa/Accra') - make_interval(days => $3 - 1)) AT TIME ZONE 'Africa/Accra'
+       GROUP BY 1
+       ORDER BY volume_minor DESC, count DESC`,
+      [orgId, livemode, days],
+    );
+
+    const totalMixCount = networkMixRes.rows.reduce((s, r) => s + Number(r.count), 0);
+    const RAIL_LABELS: Record<string, string> = {
+      mtn_momo: 'MTN MoMo',
+      telecel_cash: 'Telecel Cash',
+      at_money: 'AT Money',
+      cards: 'Cards',
+    };
+    const networkMix = networkMixRes.rows.map((r) => ({
+      rail: r.bucket as string,
+      label: RAIL_LABELS[r.bucket as string] ?? (r.bucket as string),
+      count: Number(r.count),
+      volumeMinor: String(r.volume_minor),
+      percent: totalMixCount > 0 ? Math.round((Number(r.count) / totalMixCount) * 100) : 0,
+    }));
+
+    // Chart 3: Success rate over time
+    const successSeriesRes = await this.pool.query(
+      `SELECT
+         to_char((created_at AT TIME ZONE 'Africa/Accra')::date, 'YYYY-MM-DD') AS day,
+         COUNT(*)::int AS attempted,
+         COUNT(*) FILTER (WHERE status = 'succeeded')::int AS succeeded,
+         COALESCE(ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'succeeded') / NULLIF(COUNT(*), 0), 1), 0)::float AS rate_pct
+       FROM sika.payments
+       WHERE organization_id = $1 AND livemode = $2
+         AND created_at >= (date_trunc('day', now() AT TIME ZONE 'Africa/Accra') - make_interval(days => $3 - 1)) AT TIME ZONE 'Africa/Accra'
+       GROUP BY 1
+       ORDER BY 1 ASC`,
+      [orgId, livemode, days],
+    );
+    const totalAttempted = successSeriesRes.rows.reduce((s, r) => s + Number(r.attempted), 0);
+    const totalSucceeded = successSeriesRes.rows.reduce((s, r) => s + Number(r.succeeded), 0);
+    const overallPer100 =
+      totalAttempted > 0 ? Math.round((totalSucceeded / totalAttempted) * 100) : 0;
+
+    // Chart 4: Payouts to your bank over time
+    const payoutsOverTimeRes = await this.pool.query(
+      `SELECT
+         to_char((created_at AT TIME ZONE 'Africa/Accra')::date, 'YYYY-MM-DD') AS day,
+         COALESCE(SUM(amount_minor), 0)::text AS amount_minor,
+         COUNT(*)::int AS count
+       FROM sika.payouts
+       WHERE organization_id = $1 AND $2 = true AND status = 'paid'
+         AND created_at >= (date_trunc('day', now() AT TIME ZONE 'Africa/Accra') - make_interval(days => $3 - 1)) AT TIME ZONE 'Africa/Accra'
+       GROUP BY 1
+       ORDER BY 1 ASC`,
+      [orgId, livemode, days],
+    );
+
+    // Chart 5: Busiest hours of the day (0..23 Africa/Accra)
+    const hoursRes = await this.pool.query(
+      `WITH hrs AS (SELECT generate_series(0, 23) AS h),
+       agg AS (
+         SELECT EXTRACT(HOUR FROM (created_at AT TIME ZONE 'Africa/Accra'))::int AS h,
+                COUNT(*)::int AS count,
+                COALESCE(SUM(amount_minor) FILTER (WHERE status = 'succeeded'), 0)::text AS volume_minor
+         FROM sika.payments
+         WHERE organization_id = $1 AND livemode = $2
+           AND created_at >= (date_trunc('day', now() AT TIME ZONE 'Africa/Accra') - make_interval(days => $3 - 1)) AT TIME ZONE 'Africa/Accra'
+         GROUP BY 1
+       )
+       SELECT hrs.h AS hour,
+              COALESCE(agg.count, 0)::int AS count,
+              COALESCE(agg.volume_minor, '0') AS volume_minor
+       FROM hrs
+       LEFT JOIN agg ON agg.h = hrs.h
+       ORDER BY hrs.h ASC`,
+      [orgId, livemode, days],
+    );
+
     return {
       organizationId: orgId,
       livemode,
@@ -96,6 +227,37 @@ export class DashboardService {
       volumeSeries: volumeSeriesRes.rows,
       paymentMix: mixRes.rows,
       recentPayments: recentRes.rows,
+      charts: {
+        days,
+        moneyInOut: moneyInOutRes.rows.map((r) => ({
+          day: r.day as string,
+          moneyInMinor: String(r.money_in_minor),
+          moneyOutMinor: String(r.money_out_minor),
+        })),
+        networkMix,
+        successRate: {
+          overallPer100,
+          attempted: totalAttempted,
+          succeeded: totalSucceeded,
+          series: successSeriesRes.rows.map((r) => ({
+            day: r.day as string,
+            attempted: Number(r.attempted),
+            succeeded: Number(r.succeeded),
+            ratePct: Number(r.rate_pct),
+          })),
+        },
+        payoutsOverTime: payoutsOverTimeRes.rows.map((r) => ({
+          day: r.day as string,
+          amountMinor: String(r.amount_minor),
+          count: Number(r.count),
+        })),
+        busiestHours: hoursRes.rows.map((r) => ({
+          hour: Number(r.hour),
+          label: `${String(r.hour).padStart(2, '0')}:00`,
+          count: Number(r.count),
+          volumeMinor: String(r.volume_minor),
+        })),
+      },
     };
   }
 

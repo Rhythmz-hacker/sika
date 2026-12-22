@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { formatMinor } from '@sika/shared/money';
 import { MoneyText, SikaCard } from '@sika/ui';
 import { useDashboard } from '@/components/dashboard-context';
+import { MerchantCharts, type DashboardChartsData } from '@/components/merchant-charts';
 import { bffFetch } from '@/lib/browser-api';
 
 interface SummaryResponse {
@@ -31,29 +32,26 @@ interface SummaryResponse {
     payer_name_resolved: string | null;
     created_at: string;
   }>;
+  charts?: DashboardChartsData;
 }
 
 export default function DashboardOverviewPage() {
   const { org, livemode } = useDashboard();
   const [data, setData] = useState<SummaryResponse | null>(null);
+  const [days, setDays] = useState<7 | 30 | 90>(30);
 
   useEffect(() => {
     if (!org) return;
-    bffFetch<SummaryResponse>(`/api/proxy/organizations/${org.id}/dashboard?livemode=${livemode}`).then(
-      (res) => {
-        if (res.ok) setData(res.data);
-      },
-    );
-  }, [org, livemode]);
+    bffFetch<SummaryResponse>(
+      `/api/proxy/organizations/${org.id}/dashboard?livemode=${livemode}&days=${days}`,
+    ).then((res) => {
+      if (res.ok) setData(res.data);
+    });
+  }, [org, livemode, days]);
 
   if (!data) {
     return <div className="text-sm opacity-75">Loading overview...</div>;
   }
-
-  const maxVol = Math.max(
-    1,
-    ...data.volumeSeries.map((d) => Number(BigInt(d.volume_minor))),
-  );
 
   return (
     <div className="space-y-6">
@@ -89,53 +87,10 @@ export default function DashboardOverviewPage() {
         </SikaCard>
       </div>
 
-      {/* Volume Chart & Payment Mix */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <SikaCard>
-          <h2 className="text-base font-bold mb-3">7-Day Volume</h2>
-          {data.volumeSeries.length === 0 ? (
-            <p className="text-sm opacity-70">No payments yet in this mode.</p>
-          ) : (
-            <div className="space-y-2">
-              {data.volumeSeries.map((item) => {
-                const pct = Math.max(4, Math.round((Number(item.volume_minor) / maxVol) * 100));
-                return (
-                  <div key={item.day} className="space-y-1">
-                    <div className="flex justify-between text-xs">
-                      <span>{item.day}</span>
-                      <span className="font-semibold">{formatMinor(item.volume_minor)}</span>
-                    </div>
-                    <div className="h-2.5 rounded-full bg-black/10 overflow-hidden">
-                      <div
-                        className="h-full rounded-full"
-                        style={{ width: `${pct}%`, backgroundColor: '#0F3D2E' }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </SikaCard>
-
-        <SikaCard>
-          <h2 className="text-base font-bold mb-3">Payment Mix</h2>
-          {data.paymentMix.length === 0 ? (
-            <p className="text-sm opacity-70">No rail breakdown yet.</p>
-          ) : (
-            <ul className="space-y-2 text-sm">
-              {data.paymentMix.map((m) => (
-                <li key={m.rail} className="flex items-center justify-between border-b pb-2 last:border-b-0" style={{ borderColor: '#DDD2BE' }}>
-                  <span className="font-medium uppercase">{m.rail.replace('_', ' ')}</span>
-                  <span>
-                    {m.count} txns · <strong>{formatMinor(m.volume_minor)}</strong>
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </SikaCard>
-      </div>
+      {/* Merchant Analytics Charts */}
+      {data.charts && (
+        <MerchantCharts charts={data.charts} days={days} onDaysChange={setDays} />
+      )}
 
       {/* Recent Payments */}
       <SikaCard>

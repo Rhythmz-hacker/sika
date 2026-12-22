@@ -17,7 +17,8 @@
     "jose": "^6.3.1",
     "next": "^15.1.6",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "recharts": "^3.11.3"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
