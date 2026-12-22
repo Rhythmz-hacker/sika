@@ -9,11 +9,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AppModule } from '../app.module.js';
 import { PG_POOL } from '../database/database.module.js';
 
-/**
- * Lightweight local S3/MinIO HTTP server so StorageService exercises the real
- * @aws-sdk/client-s3 PutObject/HeadBucket/CreateBucket + presigned URLs in tests
- * without requiring an external Docker daemon.
- */
 function startLocalS3Stub(): Promise<{ server: Server; endpoint: string; objects: Map<string, Buffer> }> {
   const objects = new Map<string, Buffer>();
   const buckets = new Set<string>();
@@ -87,163 +82,180 @@ describe('OrganizationsModule & OpsModule (Phase 3 integration)', () => {
     else process.env.MINIO_ENDPOINT = prevMinioEndpoint;
   });
 
-  it('enforces onboarding, role permissions, file validation, MinIO upload, and Ops KYC approval', async () => {
-    // 1. Register owner, viewer, finance, outsider, and risk_analyst
-    const ts = Date.now();
-    const ownerRes = await request(app.getHttpServer())
+  async function createUserAndOrg(label: string) {
+    const email = `${label}-${Date.now()}-${Math.floor(Math.random() * 1e6)}@sika.gh`;
+    const reg = await request(app.getHttpServer())
       .post('/v1/auth/register')
-      .send({ fullName: 'Afua Serwaa', email: `afua-${ts}@kitchen.gh`, password: 'Password123!' })
+      .send({ fullName: `User ${label}`, email, password: 'Password123!' })
       .expect(201);
-    const ownerToken = ownerRes.body.tokens.accessToken as string;
-    const ownerId = ownerRes.body.user.id as string;
+    const token = reg.body.tokens.accessToken as string;
+    const userId = reg.body.user.id as string;
 
-    const viewerRes = await request(app.getHttpServer())
-      .post('/v1/auth/register')
-      .send({ fullName: 'Viewer User', email: `viewer-${ts}@kitchen.gh`, password: 'Password123!' })
-      .expect(201);
-    const viewerToken = viewerRes.body.tokens.accessToken as string;
-    const viewerId = viewerRes.body.user.id as string;
-
-    const financeRes = await request(app.getHttpServer())
-      .post('/v1/auth/register')
-      .send({ fullName: 'Finance User', email: `finance-${ts}@kitchen.gh`, password: 'Password123!' })
-      .expect(201);
-    const financeToken = financeRes.body.tokens.accessToken as string;
-    const financeId = financeRes.body.user.id as string;
-
-    const outsiderRes = await request(app.getHttpServer())
-      .post('/v1/auth/register')
-      .send({ fullName: 'Outsider User', email: `outsider-${ts}@other.gh`, password: 'Password123!' })
-      .expect(201);
-    const outsiderToken = outsiderRes.body.tokens.accessToken as string;
-
-    const analystRes = await request(app.getHttpServer())
-      .post('/v1/auth/register')
-      .send({ fullName: 'Risk Analyst', email: `analyst-${ts}@sika.gh`, password: 'Password123!' })
-      .expect(201);
-    const analystToken = analystRes.body.tokens.accessToken as string;
-    const analystId = analystRes.body.user.id as string;
-    await pool.query(`UPDATE sika.users SET platform_role = 'risk_analyst' WHERE id = $1`, [
-      analystId,
-    ]);
-
-    // 2. Duplicate Ghana Card rejected
-    const ghCard = `GHA-${Math.floor(100000000 + Math.random() * 899999999)}-1`;
-    await request(app.getHttpServer())
-      .post('/v1/users/me/ghana-card')
-      .set('Authorization', `Bearer ${ownerToken}`)
-      .send({ ghanaCardNumber: ghCard })
-      .expect(200);
-
-    await request(app.getHttpServer())
-      .post('/v1/users/me/ghana-card')
-      .set('Authorization', `Bearer ${outsiderToken}`)
-      .send({ ghanaCardNumber: ghCard })
-      .expect(409);
-
-    // 3. Create merchant org + add viewer & finance members
-    const orgRes = await request(app.getHttpServer())
+    const org = await request(app.getHttpServer())
       .post('/v1/organizations')
-      .set('Authorization', `Bearer ${ownerToken}`)
-      .send({ type: 'merchant', displayName: "Afua's Kitchen", category: 'food_and_drink' })
+      .set('Authorization', `Bearer ${token}`)
+      .send({ type: 'merchant', displayName: `Org ${label}` })
       .expect(201);
-    const orgId = orgRes.body.id as string;
+    return { token, userId, orgId: org.body.id as string };
+  }
+
+  async function createUser(label: string) {
+    const email = `${label}-${Date.now()}-${Math.floor(Math.random() * 1e6)}@sika.gh`;
+    const reg = await request(app.getHttpServer())
+      .post('/v1/auth/register')
+      .send({ fullName: `User ${label}`, email, password: 'Password123!' })
+      .expect(201);
+    return {
+      token: reg.body.tokens.accessToken as string,
+      userId: reg.body.user.id as string,
+    };
+  }
+
+  it('enforces organization role permissions (viewer cannot add payout account; finance can)', async () => {
+    const owner = await createUserAndOrg('roles-owner');
+    const viewer = await createUser('roles-viewer');
+    const finance = await createUser('roles-finance');
+    const outsider = await createUser('roles-outsider');
 
     await pool.query(
       `INSERT INTO sika.organization_members (organization_id, user_id, role, invited_by)
        VALUES ($1, $2, 'viewer', $4), ($1, $3, 'finance', $4)`,
-      [orgId, viewerId, financeId, ownerId],
+      [owner.orgId, viewer.userId, finance.userId, owner.userId],
     );
 
-    // Outsider blocked
     await request(app.getHttpServer())
-      .get(`/v1/organizations/${orgId}`)
-      .set('Authorization', `Bearer ${outsiderToken}`)
+      .get(`/v1/organizations/${owner.orgId}`)
+      .set('Authorization', `Bearer ${outsider.token}`)
       .expect(403);
 
-    // 4. Sole trader vs company registration rule + terms_acceptances
     await request(app.getHttpServer())
-      .post(`/v1/organizations/${orgId}/business-profile`)
-      .set('Authorization', `Bearer ${ownerToken}`)
+      .post(`/v1/organizations/${owner.orgId}/settlement-accounts`)
+      .set('Authorization', `Bearer ${viewer.token}`)
+      .send({ kind: 'mobile_money', rail: 'mtn_momo', accountNumber: '0244123456', isDefault: true })
+      .expect(403);
+
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${owner.orgId}/settlement-accounts`)
+      .set('Authorization', `Bearer ${finance.token}`)
+      .send({ kind: 'mobile_money', rail: 'mtn_momo', accountNumber: '0244123456', isDefault: true })
+      .expect(201);
+  });
+
+  it('rejects duplicate Ghana Card numbers across users', async () => {
+    const u1 = await createUser('ghcard-1');
+    const u2 = await createUser('ghcard-2');
+    const ghCard = `GHA-${Math.floor(100000000 + Math.random() * 899999999)}-1`;
+
+    await request(app.getHttpServer())
+      .post('/v1/users/me/ghana-card')
+      .set('Authorization', `Bearer ${u1.token}`)
+      .send({ ghanaCardNumber: ghCard })
+      .expect(200);
+
+    await request(app.getHttpServer())
+      .post('/v1/users/me/ghana-card')
+      .set('Authorization', `Bearer ${u2.token}`)
+      .send({ ghanaCardNumber: ghCard })
+      .expect(409);
+  });
+
+  it('enforces sole_trader vs limited_company registration_number rule', async () => {
+    const owner = await createUserAndOrg('reg-rule');
+
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${owner.orgId}/business-profile`)
+      .set('Authorization', `Bearer ${owner.token}`)
       .send({ businessType: 'limited_company' })
       .expect(400);
 
-    // Sole trader succeeds without registrationNumber
     await request(app.getHttpServer())
-      .post(`/v1/organizations/${orgId}/business-profile`)
-      .set('Authorization', `Bearer ${ownerToken}`)
+      .post(`/v1/organizations/${owner.orgId}/business-profile`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ businessType: 'sole_trader', city: 'Accra', region: 'Greater Accra' })
+      .expect(200);
+  });
+
+  it('records terms_acceptances with document, version, IP, and user agent', async () => {
+    const owner = await createUserAndOrg('terms');
+
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${owner.orgId}/business-profile`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .set('User-Agent', 'SikaTestAgent/1.0')
       .send({
         businessType: 'sole_trader',
-        city: 'Accra',
-        region: 'Greater Accra',
         acceptTermsVersion: '2026-01',
       })
-      .set('User-Agent', 'SikaTestAgent/1.0')
       .expect(200);
 
     const termsRow = await pool.query(
-      `SELECT document, version, user_agent FROM sika.terms_acceptances WHERE organization_id = $1`,
-      [orgId],
+      `SELECT document, version, ip, user_agent FROM sika.terms_acceptances WHERE organization_id = $1`,
+      [owner.orgId],
     );
     expect(termsRow.rowCount).toBe(1);
     expect(termsRow.rows[0]!.document).toBe('merchant_terms');
     expect(termsRow.rows[0]!.version).toBe('2026-01');
+    expect(termsRow.rows[0]!.ip).toBeTruthy();
     expect(termsRow.rows[0]!.user_agent).toBe('SikaTestAgent/1.0');
+  });
 
-    // 5. Role permissions + one default payout account
-    // Viewer CANNOT add settlement account
-    await request(app.getHttpServer())
-      .post(`/v1/organizations/${orgId}/settlement-accounts`)
-      .set('Authorization', `Bearer ${viewerToken}`)
-      .send({ kind: 'mobile_money', rail: 'mtn_momo', accountNumber: '0244123456', isDefault: true })
-      .expect(403);
+  it('enforces a single default payout account per organization', async () => {
+    const owner = await createUserAndOrg('default-sa');
 
-    // Finance CAN add settlement account
     await request(app.getHttpServer())
-      .post(`/v1/organizations/${orgId}/settlement-accounts`)
-      .set('Authorization', `Bearer ${financeToken}`)
+      .post(`/v1/organizations/${owner.orgId}/settlement-accounts`)
+      .set('Authorization', `Bearer ${owner.token}`)
       .send({ kind: 'mobile_money', rail: 'mtn_momo', accountNumber: '0244123456', isDefault: true })
       .expect(201);
 
-    // Second default account atomically replaces the first
     await request(app.getHttpServer())
-      .post(`/v1/organizations/${orgId}/settlement-accounts`)
-      .set('Authorization', `Bearer ${ownerToken}`)
+      .post(`/v1/organizations/${owner.orgId}/settlement-accounts`)
+      .set('Authorization', `Bearer ${owner.token}`)
       .send({ kind: 'bank', bankCode: 'GCB', accountNumber: '1234567890123', isDefault: true })
       .expect(201);
 
     const defaultCount = await pool.query(
       `SELECT COUNT(*)::int AS cnt FROM sika.settlement_accounts
        WHERE organization_id = $1 AND is_default = true AND disabled_at IS NULL`,
-      [orgId],
+      [owner.orgId],
     );
     expect(defaultCount.rows[0]!.cnt).toBe(1);
+  });
 
-    // 6. KYC file upload validation (magic bytes + size) & MinIO signed URL
-    // Spoofed .jpg containing plain text -> 400
+  it('rejects KYC files with spoofed extensions using magic-byte inspection', async () => {
+    const owner = await createUserAndOrg('magic-bytes');
+
     await request(app.getHttpServer())
-      .post(`/v1/organizations/${orgId}/kyc-documents`)
-      .set('Authorization', `Bearer ${ownerToken}`)
+      .post(`/v1/organizations/${owner.orgId}/kyc-documents`)
+      .set('Authorization', `Bearer ${owner.token}`)
       .field('docType', 'ghana_card_front')
       .attach('file', Buffer.from('not-actually-a-jpeg'), { filename: 'fake.jpg' })
       .expect(400);
+  });
 
-    // Oversized (> 10 MB) -> 413
+  it('rejects KYC files larger than 10 MB', async () => {
+    const owner = await createUserAndOrg('max-size');
+
     const over10Mb = Buffer.alloc(10 * 1024 * 1024 + 100);
     over10Mb.write('%PDF-', 0, 'ascii');
+
     await request(app.getHttpServer())
-      .post(`/v1/organizations/${orgId}/kyc-documents`)
-      .set('Authorization', `Bearer ${ownerToken}`)
+      .post(`/v1/organizations/${owner.orgId}/kyc-documents`)
+      .set('Authorization', `Bearer ${owner.token}`)
       .field('docType', 'business_registration')
       .attach('file', over10Mb, { filename: 'huge.pdf' })
       .expect(413);
+  });
 
-    // Valid PDF -> 201 + sha256 + stored in MinIO + signed URL
+  it('uploads valid KYC PDF to private MinIO bucket with sha256 and returns short-lived signed URL', async () => {
+    const owner = await createUserAndOrg('minio-upload');
+
     const validPdf = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF');
     const expectedSha = createHash('sha256').update(validPdf).digest('hex');
+
     const uploadRes = await request(app.getHttpServer())
-      .post(`/v1/organizations/${orgId}/kyc-documents`)
-      .set('Authorization', `Bearer ${ownerToken}`)
+      .post(`/v1/organizations/${owner.orgId}/kyc-documents`)
+      .set('Authorization', `Bearer ${owner.token}`)
       .field('docType', 'ghana_card_front')
       .attach('file', validPdf, { filename: 'card.pdf' })
       .expect(201);
@@ -252,28 +264,54 @@ describe('OrganizationsModule & OpsModule (Phase 3 integration)', () => {
     expect(s3Stub.objects.has(`sika-kyc/${uploadRes.body.storage_key as string}`)).toBe(true);
 
     const urlRes = await request(app.getHttpServer())
-      .get(`/v1/organizations/${orgId}/kyc-documents/${uploadRes.body.id as string}/url`)
-      .set('Authorization', `Bearer ${ownerToken}`)
+      .get(`/v1/organizations/${owner.orgId}/kyc-documents/${uploadRes.body.id as string}/url`)
+      .set('Authorization', `Bearer ${owner.token}`)
       .expect(200);
     expect(urlRes.body.url).toContain('X-Amz-Expires=300');
+  });
 
-    // 7. Submit KYC + Ops approval (merchant cannot self-approve, risk_analyst can)
+  it('blocks merchants from approving their own KYC', async () => {
+    const owner = await createUserAndOrg('self-approve');
+
     await request(app.getHttpServer())
-      .post(`/v1/organizations/${orgId}/submit-kyc`)
-      .set('Authorization', `Bearer ${ownerToken}`)
+      .post(`/v1/organizations/${owner.orgId}/business-profile`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ businessType: 'sole_trader' })
       .expect(200);
 
-    // Merchant owner cannot approve their own KYC
     await request(app.getHttpServer())
-      .post(`/v1/ops/organizations/${orgId}/kyc-decision`)
-      .set('Authorization', `Bearer ${ownerToken}`)
+      .post(`/v1/organizations/${owner.orgId}/submit-kyc`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .expect(200);
+
+    await request(app.getHttpServer())
+      .post(`/v1/ops/organizations/${owner.orgId}/kyc-decision`)
+      .set('Authorization', `Bearer ${owner.token}`)
       .send({ decision: 'approved' })
       .expect(403);
+  });
 
-    // Risk analyst approves -> org moves to 'live', live ledger accounts created, audit_logs written
+  it('allows risk_analyst to approve KYC, creating live ledger accounts and audit log', async () => {
+    const owner = await createUserAndOrg('ops-approve');
+    const analyst = await createUser('ops-analyst');
+    await pool.query(`UPDATE sika.users SET platform_role = 'risk_analyst' WHERE id = $1`, [
+      analyst.userId,
+    ]);
+
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${owner.orgId}/business-profile`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({ businessType: 'sole_trader' })
+      .expect(200);
+
+    await request(app.getHttpServer())
+      .post(`/v1/organizations/${owner.orgId}/submit-kyc`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .expect(200);
+
     const opsRes = await request(app.getHttpServer())
-      .post(`/v1/ops/organizations/${orgId}/kyc-decision`)
-      .set('Authorization', `Bearer ${analystToken}`)
+      .post(`/v1/ops/organizations/${owner.orgId}/kyc-decision`)
+      .set('Authorization', `Bearer ${analyst.token}`)
       .send({ decision: 'approved', notes: 'Ghana Card verified' })
       .expect(200);
     expect(opsRes.body.organizationStatus).toBe('live');
@@ -281,16 +319,16 @@ describe('OrganizationsModule & OpsModule (Phase 3 integration)', () => {
     const liveAccounts = await pool.query(
       `SELECT purpose FROM sika.ledger_accounts
        WHERE owner_type = 'organization' AND owner_id = $1 AND livemode = true`,
-      [orgId],
+      [owner.orgId],
     );
     expect(liveAccounts.rows.map((r) => r.purpose).sort()).toEqual(['available', 'pending', 'reserve']);
 
     const auditRow = await pool.query(
       `SELECT action, actor_id FROM sika.audit_logs
        WHERE organization_id = $1 AND action = 'kyc.approved'`,
-      [orgId],
+      [owner.orgId],
     );
     expect(auditRow.rowCount).toBe(1);
-    expect(auditRow.rows[0]!.actor_id).toBe(analystId);
+    expect(auditRow.rows[0]!.actor_id).toBe(analyst.userId);
   });
 });

@@ -1,6 +1,8 @@
-import { Module } from '@nestjs/common';
+import { type MiddlewareConsumer, Module, type NestModule } from '@nestjs/common';
 import { AuthModule } from './auth/auth.module.js';
 import { DatabaseModule } from './database/database.module.js';
+import { DeveloperModule } from './developer/developer.module.js';
+import { RequestIdMiddleware } from './developer/request-id.middleware.js';
 import { HealthController } from './health.controller.js';
 import { LedgerModule } from './ledger/ledger.module.js';
 import { OpsModule } from './ops/ops.module.js';
@@ -17,7 +19,12 @@ import { StorageModule } from './storage/storage.module.js';
     AuthModule,
     OrganizationsModule,
     OpsModule,
+    DeveloperModule,
   ],
   controllers: [HealthController],
 })
-export class AppModule {}
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    consumer.apply(RequestIdMiddleware).forRoutes('*');
+  }
+}
