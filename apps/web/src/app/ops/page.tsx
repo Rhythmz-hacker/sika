@@ -89,6 +89,10 @@ export default function OpsConsolePage() {
       bffFetch<ReconRun[]>('/api/proxy/ops/reconciliation/runs'),
       bffFetch<SettlementData>('/api/proxy/ops/settlements'),
     ]);
+    if (pRes.status === 401) {
+      window.location.href = '/login?reason=session_ended';
+      return;
+    }
     if (pRes.status === 403) {
       setError('Platform staff access required for the Internal Ops Console.');
       return;
@@ -164,9 +168,22 @@ export default function OpsConsolePage() {
             INTERNAL
           </span>
         </div>
-        <Link href="/dashboard" className="text-sm font-semibold underline min-h-[44px] flex items-center">
-          Merchant Dashboard
-        </Link>
+        <div className="flex items-center gap-3">
+          <Link href="/dashboard" className="text-sm font-semibold underline min-h-[44px] flex items-center">
+            Merchant Dashboard
+          </Link>
+          <button
+            type="button"
+            onClick={async () => {
+              await bffFetch('/api/auth/logout', { method: 'POST' });
+              window.location.href = '/login?reason=signed_out';
+            }}
+            className="min-h-[44px] px-4 rounded-xl text-sm font-semibold border cursor-pointer"
+            style={{ borderColor: '#CBBCA2' }}
+          >
+            Sign out
+          </button>
+        </div>
       </header>
 
       <main className="max-w-6xl mx-auto p-6 space-y-6">

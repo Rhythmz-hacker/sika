@@ -1162,4 +1162,37 @@ export class OpsService {
       return { cleared: true, snapshotId: snap.id, note };
     });
   }
+
+  async suspendUser(
+    actorId: string,
+    userId: string,
+    reason: string,
+    ip?: string | null,
+    userAgent?: string | null,
+  ) {
+    return withTransaction(this.pool, async (client) => {
+      const prev = await client.query(`SELECT status FROM sika.users WHERE id = $1 FOR UPDATE`, [
+        userId,
+      ]);
+      if (prev.rowCount === 0) {
+        throw new NotFoundException('User not found');
+      }
+      await client.query(`UPDATE sika.users SET status = 'suspended' WHERE id = $1`, [userId]);
+      await client.query(
+        `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
+        [userId],
+      );
+      await this.logAudit(client, {
+        actorId,
+        action: 'user.suspended',
+        entityType: 'user',
+        entityId: userId,
+        before: { status: prev.rows[0]!.status },
+        after: { status: 'suspended', reason },
+        ip,
+        userAgent,
+      });
+      return { suspended: true, userId };
+    });
+  }
 }

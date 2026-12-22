@@ -61,6 +61,7 @@ import {
   shouldLockAfterBackground,
   unlockWithBiometrics,
 } from '../lib/security';
+import { logoutMobile, SessionRevokedError, walletFetch } from '../lib/api';
 
 describe('Sika Consumer Mobile App (Phase 10)', () => {
   it('HomeScreen renders balance in cedis and hides balance in app switcher (background/inactive)', () => {
@@ -178,5 +179,25 @@ describe('Sika Consumer Mobile App (Phase 10)', () => {
     const t0 = 1_000_000;
     expect(shouldLockAfterBackground(t0, t0 + 60_000)).toBe(false);
     expect(shouldLockAfterBackground(t0, t0 + BACKGROUND_LOCK_MS)).toBe(true);
+  });
+
+  it('clears SecureStore on sign out and sends user to sign-in on 401 revoked session', async () => {
+    await saveTokens({ accessToken: 'tok-acc', refreshToken: 'tok-ref' });
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+    await logoutMobile('http://127.0.0.1:4000');
+    expect(await getAccessToken()).toBeNull();
+
+    await saveTokens({ accessToken: 'revoked-tok', refreshToken: 'revoked-ref' });
+    const onSessionRevoked = vi.fn();
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ message: 'Revoked' }), { status: 401 })) as unknown as typeof fetch;
+    await expect(
+      walletFetch('http://127.0.0.1:4000', '/v1/wallet/summary', 'revoked-tok', {
+        onSessionRevoked,
+      }),
+    ).rejects.toThrow(SessionRevokedError);
+    expect(onSessionRevoked).toHaveBeenCalledTimes(1);
+    expect(await getAccessToken()).toBeNull();
+    globalThis.fetch = origFetch;
   });
 });

@@ -23,6 +23,8 @@ import type { AuthenticatedUser, OtpChannel, OtpPurpose, TokenPair } from './aut
 
 const ACCESS_TTL_SECONDS = 15 * 60; // 15 minutes
 const REFRESH_TTL_DAYS = 30;
+const WEB_IDLE_TTL_DAYS = 7;
+const REFRESH_GRACE_SECONDS = 10;
 const OTP_TTL_SECONDS = 5 * 60; // 5 minutes
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_RATE_LIMIT_MAX = 3;
@@ -31,6 +33,47 @@ const LOGIN_MAX_FAILED_ATTEMPTS = 5;
 const LOGIN_LOCKOUT_MINUTES = 15;
 const PIN_MAX_FAILED_ATTEMPTS = 3;
 const PIN_LOCKOUT_MINUTES = 30;
+
+function parseDeviceInfo(userAgent?: string, ip?: string, sessionKindOverride?: 'web' | 'mobile') {
+  const ua = userAgent ?? '';
+  let platform: 'web' | 'ios' | 'android' = 'web';
+  if (/iphone|ipad|ipod|cfnetwork|darwin/i.test(ua)) platform = 'ios';
+  else if (/android|okhttp/i.test(ua)) platform = 'android';
+
+  const isMobileApp = sessionKindOverride === 'mobile' || /sika-mobile|expo|okhttp|cfnetwork/i.test(ua);
+  const sessionKind: 'web' | 'mobile' = isMobileApp ? 'mobile' : 'web';
+
+  let browser = 'Browser';
+  if (/sika-mobile|expo/i.test(ua)) browser = 'Sika Mobile';
+  else if (/edg\//i.test(ua)) browser = 'Edge';
+  else if (/chrome|crios/i.test(ua)) browser = 'Chrome';
+  else if (/firefox|fxios/i.test(ua)) browser = 'Firefox';
+  else if (/safari/i.test(ua)) browser = 'Safari';
+
+  let os = 'Unknown OS';
+  if (/mac os x|macintosh/i.test(ua)) os = 'macOS';
+  else if (/windows/i.test(ua)) os = 'Windows';
+  else if (/iphone|ipad/i.test(ua)) os = 'iOS';
+  else if (/android/i.test(ua)) os = 'Android';
+  else if (/linux/i.test(ua)) os = 'Linux';
+
+  const deviceName = ua ? `${browser} on ${os}` : 'Unknown device';
+
+  const cleanIp = (ip ?? '').replace(/^::ffff:/, '');
+  let locationApprox = 'Accra, GH';
+  if (
+    !cleanIp ||
+    cleanIp === '127.0.0.1' ||
+    cleanIp === '::1' ||
+    cleanIp.startsWith('10.') ||
+    cleanIp.startsWith('192.168.') ||
+    cleanIp.startsWith('172.')
+  ) {
+    locationApprox = 'Local / Private Network';
+  }
+
+  return { deviceName, platform, sessionKind, locationApprox };
+}
 
 function hashRefreshToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
@@ -299,7 +342,7 @@ export class AuthService implements OnModuleInit {
 
       if (input.purpose === 'login' || input.purpose === 'signup') {
         const userRes = await client.query(
-          `SELECT id, platform_role, status FROM users WHERE id = $1`,
+          `SELECT id, full_name, email, phone_e164, platform_role, status FROM users WHERE id = $1`,
           [userId],
         );
         const user = userRes.rows[0]!;
@@ -314,6 +357,31 @@ export class AuthService implements OnModuleInit {
           ip: input.ip,
           userAgent: input.userAgent,
         });
+
+        if (input.purpose === 'login') {
+          const devInfo = parseDeviceInfo(input.userAgent, input.ip);
+          const vars = JSON.stringify({
+            title: 'New sign-in to your Sika account',
+            deviceName: devInfo.deviceName,
+            platform: devInfo.platform,
+            locationApprox: devInfo.locationApprox,
+          });
+          if (user.phone_e164) {
+            await client.query(
+              `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+               VALUES ($1, 'sms', $2, 'new_device_signin', $3::jsonb)`,
+              [user.id, user.phone_e164, vars],
+            );
+          }
+          if (user.email) {
+            await client.query(
+              `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+               VALUES ($1, 'email', $2, 'new_device_signin', $3::jsonb)`,
+              [user.id, user.email, vars],
+            );
+          }
+        }
+
         return { verified: true, tokens };
       }
 
@@ -483,67 +551,228 @@ export class AuthService implements OnModuleInit {
     }
     const tokenHash = hashRefreshToken(input.refreshToken);
 
-    const lookup = await this.pool.query(
-      `SELECT s.*, u.platform_role, u.status AS user_status
-       FROM sika.sessions s
-       JOIN sika.users u ON u.id = s.user_id
-       WHERE s.refresh_token_hash = $1`,
-      [tokenHash],
-    );
-
-    if (lookup.rowCount === 0) {
-      throw new UnauthorizedException('Invalid refresh token');
-    }
-
-    const session = lookup.rows[0]!;
-    const userId = session.user_id as string;
-
-    if (session.revoked_at !== null) {
-      await this.pool.query(
-        `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
-        [userId],
+    const result = await withTransaction(this.pool, async (client) => {
+      const lookup = await client.query(
+        `SELECT s.*, u.platform_role, u.status AS user_status
+         FROM sika.sessions s
+         JOIN sika.users u ON u.id = s.user_id
+         WHERE s.refresh_token_hash = $1
+         FOR UPDATE OF s`,
+        [tokenHash],
       );
-      throw new UnauthorizedException('Refresh token reuse detected; all sessions revoked');
-    }
 
-    if (new Date(session.expires_at as string).getTime() <= Date.now()) {
-      await this.pool.query(`UPDATE sika.sessions SET revoked_at = now() WHERE id = $1`, [
-        session.id,
-      ]);
-      throw new UnauthorizedException('Refresh token expired');
-    }
-
-    if (session.user_status !== 'active') {
-      throw new UnauthorizedException('Account is not active');
-    }
-
-    return withTransaction(this.pool, async (client) => {
-      const rotated = await client.query(
-        `UPDATE sessions SET revoked_at = now()
-         WHERE id = $1 AND revoked_at IS NULL
-         RETURNING id`,
-        [session.id],
-      );
-      if (rotated.rowCount === 0) {
-        throw new UnauthorizedException('Refresh token reuse detected');
+      if (lookup.rowCount === 0) {
+        throw new UnauthorizedException('Invalid refresh token');
       }
 
-      return this.issueSessionTokens(client, {
+      const session = lookup.rows[0]!;
+      const userId = session.user_id as string;
+
+      if (session.revoked_at !== null) {
+        // Allow a 10-second grace window when two tabs refresh the same rotated token simultaneously
+        if (session.replaced_by_session_id && session.rotated_at) {
+          const elapsedMs = Date.now() - new Date(session.rotated_at as string).getTime();
+          if (elapsedMs <= REFRESH_GRACE_SECONDS * 1000) {
+            const cached = await this.redis.get(`refresh:grace:${session.id as string}`);
+            if (cached) {
+              const repCheck = await client.query(
+                `SELECT revoked_at FROM sika.sessions WHERE id = $1`,
+                [session.replaced_by_session_id],
+              );
+              if (repCheck.rowCount && repCheck.rows[0]!.revoked_at === null) {
+                return { tokens: JSON.parse(cached) as TokenPair, rotatedFromSessionId: null };
+              }
+            }
+          }
+        }
+
+        await client.query(
+          `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
+          [userId],
+        );
+        return { tokens: null, rotatedFromSessionId: null, error: 'Refresh token reuse detected; all sessions revoked' };
+      }
+
+      if (new Date(session.expires_at as string).getTime() <= Date.now()) {
+        await client.query(`UPDATE sika.sessions SET revoked_at = now() WHERE id = $1`, [
+          session.id,
+        ]);
+        return { tokens: null, rotatedFromSessionId: null, error: 'Refresh token expired' };
+      }
+
+      if (
+        session.idle_expires_at &&
+        new Date(session.idle_expires_at as string).getTime() <= Date.now()
+      ) {
+        await client.query(`UPDATE sika.sessions SET revoked_at = now() WHERE id = $1`, [
+          session.id,
+        ]);
+        return { tokens: null, rotatedFromSessionId: null, error: 'Session expired due to inactivity' };
+      }
+
+      if (session.user_status !== 'active') {
+        return { tokens: null, rotatedFromSessionId: null, error: 'Account is not active' };
+      }
+
+      await client.query(
+        `UPDATE sessions SET revoked_at = now(), rotated_at = now() WHERE id = $1`,
+        [session.id],
+      );
+
+      const issued = await this.issueSessionTokens(client, {
         userId,
         platformRole: session.platform_role as string,
         deviceId: (session.device_id as string | null) ?? undefined,
+        sessionKind: (session.session_kind as 'web' | 'mobile' | undefined) ?? undefined,
         ip: input.ip,
         userAgent: input.userAgent,
       });
+
+      const newPayload = jwt.decode(issued.accessToken) as { sid: string };
+      await client.query(
+        `UPDATE sessions SET replaced_by_session_id = $1 WHERE id = $2`,
+        [newPayload.sid, session.id],
+      );
+
+      await this.redis.set(
+        `refresh:grace:${session.id as string}`,
+        JSON.stringify(issued),
+        'EX',
+        REFRESH_GRACE_SECONDS,
+      );
+
+      return { tokens: issued, rotatedFromSessionId: session.id as string };
+    });
+
+    if (!result.tokens) {
+      throw new UnauthorizedException(result.error ?? 'Invalid refresh token');
+    }
+    return result.tokens;
+  }
+
+  async logout(refreshToken?: string, sessionId?: string): Promise<void> {
+    if (refreshToken) {
+      const tokenHash = hashRefreshToken(refreshToken);
+      await this.pool.query(
+        `UPDATE sika.sessions SET revoked_at = now() WHERE refresh_token_hash = $1 AND revoked_at IS NULL`,
+        [tokenHash],
+      );
+    }
+    if (sessionId) {
+      await this.pool.query(
+        `UPDATE sika.sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL`,
+        [sessionId],
+      );
+    }
+  }
+
+  async logoutAll(userId: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
+      [userId],
+    );
+  }
+
+  async listSessions(userId: string, currentSessionId: string) {
+    const res = await this.pool.query(
+      `SELECT id, device_id, device_name, platform, location_approx, session_kind,
+              created_at, last_active_at, expires_at
+       FROM sika.sessions
+       WHERE user_id = $1
+         AND revoked_at IS NULL
+         AND expires_at > now()
+         AND (idle_expires_at IS NULL OR idle_expires_at > now())
+       ORDER BY last_active_at DESC`,
+      [userId],
+    );
+    return res.rows.map((r) => ({
+      id: r.id as string,
+      deviceId: (r.device_id as string | null) ?? null,
+      deviceName: (r.device_name as string | null) ?? 'Unknown device',
+      platform: (r.platform as string | null) ?? 'web',
+      locationApprox: (r.location_approx as string | null) ?? 'Accra, GH',
+      sessionKind: r.session_kind as string,
+      createdAt: r.created_at,
+      lastActiveAt: r.last_active_at,
+      expiresAt: r.expires_at,
+      isCurrent: r.id === currentSessionId,
+    }));
+  }
+
+  async revokeSession(userId: string, sessionId: string): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      const res = await client.query(
+        `UPDATE sika.sessions SET revoked_at = now()
+         WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+         RETURNING device_id`,
+        [sessionId, userId],
+      );
+      const deviceId = res.rows[0]?.device_id as string | null | undefined;
+      if (deviceId) {
+        await client.query(
+          `UPDATE sika.devices SET trusted = false WHERE id = $1 AND user_id = $2`,
+          [deviceId, userId],
+        );
+      }
     });
   }
 
-  async logout(refreshToken: string): Promise<void> {
-    if (!refreshToken) return;
-    const tokenHash = hashRefreshToken(refreshToken);
+  async changePassword(userId: string, currentPassword: string, newPassword: string): Promise<void> {
+    if (!newPassword || newPassword.length < 8) {
+      throw new BadRequestException('New password must be at least 8 characters');
+    }
+    const uRes = await this.pool.query(
+      `SELECT password_hash FROM sika.users WHERE id = $1`,
+      [userId],
+    );
+    if (uRes.rowCount === 0 || !uRes.rows[0]!.password_hash) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
+    const valid = await argon2.verify(uRes.rows[0]!.password_hash as string, currentPassword);
+    if (!valid) {
+      throw new UnauthorizedException('Current password is incorrect');
+    }
+    const newHash = await argon2.hash(newPassword, { type: argon2.argon2id });
+    await withTransaction(this.pool, async (client) => {
+      await client.query(`UPDATE sika.users SET password_hash = $1 WHERE id = $2`, [newHash, userId]);
+      await client.query(
+        `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
+        [userId],
+      );
+    });
+  }
+
+  async validateActiveSession(sessionId: string, userId: string): Promise<void> {
+    const res = await this.pool.query(
+      `SELECT s.id, s.revoked_at, s.expires_at, s.idle_expires_at, s.session_kind, u.status AS user_status
+       FROM sika.sessions s
+       JOIN sika.users u ON u.id = s.user_id
+       WHERE s.id = $1 AND s.user_id = $2`,
+      [sessionId, userId],
+    );
+    if (res.rowCount === 0) {
+      throw new UnauthorizedException('Session not found');
+    }
+    const s = res.rows[0]!;
+    if (s.revoked_at !== null || s.user_status !== 'active') {
+      throw new UnauthorizedException('Session has been revoked');
+    }
+    if (new Date(s.expires_at as string).getTime() <= Date.now()) {
+      throw new UnauthorizedException('Session expired');
+    }
+    if (s.idle_expires_at && new Date(s.idle_expires_at as string).getTime() <= Date.now()) {
+      await this.pool.query(`UPDATE sika.sessions SET revoked_at = now() WHERE id = $1`, [sessionId]);
+      throw new UnauthorizedException('Session expired due to inactivity');
+    }
+    // Slide last_active_at and 7-day idle window for web sessions
     await this.pool.query(
-      `UPDATE sika.sessions SET revoked_at = now() WHERE refresh_token_hash = $1 AND revoked_at IS NULL`,
-      [tokenHash],
+      s.session_kind === 'web'
+        ? `UPDATE sika.sessions
+           SET last_active_at = now(),
+               idle_expires_at = LEAST(expires_at, now() + make_interval(days => $2))
+           WHERE id = $1`
+        : `UPDATE sika.sessions SET last_active_at = now() WHERE id = $1`,
+      s.session_kind === 'web' ? [sessionId, WEB_IDLE_TTL_DAYS] : [sessionId],
     );
   }
 
@@ -551,13 +780,26 @@ export class AuthService implements OnModuleInit {
     if (!/^\d{4,6}$/.test(pin)) {
       throw new BadRequestException('Wallet PIN must be 4 to 6 digits');
     }
-    const pinHash = await argon2.hash(pin, { type: argon2.argon2id });
-    await this.pool.query(
-      `UPDATE sika.users
-       SET wallet_pin_hash = $1, failed_pin_count = 0, pin_locked_until = NULL
-       WHERE id = $2`,
-      [pinHash, userId],
+    const existing = await this.pool.query(
+      `SELECT wallet_pin_hash FROM sika.users WHERE id = $1`,
+      [userId],
     );
+    const hadPin = Boolean(existing.rows[0]?.wallet_pin_hash);
+    const pinHash = await argon2.hash(pin, { type: argon2.argon2id });
+    await withTransaction(this.pool, async (client) => {
+      await client.query(
+        `UPDATE sika.users
+         SET wallet_pin_hash = $1, failed_pin_count = 0, pin_locked_until = NULL
+         WHERE id = $2`,
+        [pinHash, userId],
+      );
+      if (hadPin) {
+        await client.query(
+          `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
+          [userId],
+        );
+      }
+    });
   }
 
   async verifyWalletPin(userId: string, pin: string): Promise<boolean> {
@@ -660,25 +902,28 @@ export class AuthService implements OnModuleInit {
       deviceFingerprint?: string;
       trustDevice?: boolean;
       deviceId?: string;
+      sessionKind?: 'web' | 'mobile';
       ip?: string;
       userAgent?: string;
     },
   ): Promise<TokenPair> {
+    const devInfo = parseDeviceInfo(params.userAgent, params.ip, params.sessionKind);
     let deviceId = params.deviceId ?? null;
 
     if (!deviceId && params.deviceFingerprint) {
       const fpHash = hashForLookup(params.deviceFingerprint, this.config.hashPepper);
       const trusted = params.trustDevice ?? false;
       const devRes = await client.query(
-        `INSERT INTO devices (user_id, fingerprint_hash, trusted, last_ip)
-         VALUES ($1, $2, $3, $4::inet)
+        `INSERT INTO devices (user_id, fingerprint_hash, platform, trusted, last_ip)
+         VALUES ($1, $2, $3, $4, $5::inet)
          ON CONFLICT (user_id, fingerprint_hash)
          DO UPDATE SET
            trusted = devices.trusted OR EXCLUDED.trusted,
+           platform = COALESCE(EXCLUDED.platform, devices.platform),
            last_seen_at = now(),
            last_ip = COALESCE(EXCLUDED.last_ip, devices.last_ip)
          RETURNING id`,
-        [params.userId, fpHash, trusted, params.ip ?? null],
+        [params.userId, fpHash, devInfo.platform, trusted, params.ip ?? null],
       );
       deviceId = devRes.rows[0]!.id as string;
     }
@@ -688,17 +933,29 @@ export class AuthService implements OnModuleInit {
 
     const isOpsUser = params.platformRole !== 'none';
     const accessTtl = isOpsUser ? 30 * 60 : ACCESS_TTL_SECONDS;
+    const effectiveKind = isOpsUser ? 'ops' : devInfo.sessionKind;
 
     const sessionRes = await client.query(
       isOpsUser
-        ? `INSERT INTO sessions (user_id, device_id, refresh_token_hash, ip, user_agent, expires_at)
-           VALUES ($1, $2, $3, $4::inet, $5, now() + interval '30 minutes')
+        ? `INSERT INTO sessions
+             (user_id, device_id, refresh_token_hash, ip, user_agent, expires_at, idle_expires_at, session_kind, device_name, platform, location_approx)
+           VALUES ($1, $2, $3, $4::inet, $5, now() + interval '30 minutes', now() + interval '30 minutes', 'ops', $6, $7, $8)
            RETURNING id`
-        : `INSERT INTO sessions (user_id, device_id, refresh_token_hash, ip, user_agent, expires_at)
-           VALUES ($1, $2, $3, $4::inet, $5, now() + make_interval(days => $6))
+        : `INSERT INTO sessions
+             (user_id, device_id, refresh_token_hash, ip, user_agent, expires_at, idle_expires_at, session_kind, device_name, platform, location_approx)
+           VALUES ($1, $2, $3, $4::inet, $5, now() + make_interval(days => $6), now() + make_interval(days => $7), $8, $9, $10, $11)
            RETURNING id`,
       isOpsUser
-        ? [params.userId, deviceId, refreshTokenHash, params.ip ?? null, params.userAgent ?? null]
+        ? [
+            params.userId,
+            deviceId,
+            refreshTokenHash,
+            params.ip ?? null,
+            params.userAgent ?? null,
+            devInfo.deviceName,
+            devInfo.platform,
+            devInfo.locationApprox,
+          ]
         : [
             params.userId,
             deviceId,
@@ -706,6 +963,11 @@ export class AuthService implements OnModuleInit {
             params.ip ?? null,
             params.userAgent ?? null,
             REFRESH_TTL_DAYS,
+            effectiveKind === 'mobile' ? REFRESH_TTL_DAYS : WEB_IDLE_TTL_DAYS,
+            effectiveKind,
+            devInfo.deviceName,
+            devInfo.platform,
+            devInfo.locationApprox,
           ],
     );
     const sessionId = sessionRes.rows[0]!.id as string;

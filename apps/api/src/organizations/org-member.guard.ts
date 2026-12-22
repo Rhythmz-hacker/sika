@@ -36,7 +36,8 @@ export class OrgMemberGuard implements CanActivate {
     }
 
     const res = await this.pool.query(
-      `SELECT role FROM sika.organization_members WHERE organization_id = $1 AND user_id = $2`,
+      `SELECT role FROM sika.organization_members
+       WHERE organization_id = $1 AND user_id = $2 AND removed_at IS NULL`,
       [orgId, userId],
     );
     if (res.rowCount === 0) {

@@ -1,7 +1,9 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
+  HttpCode,
   Inject,
   Param,
   Post,
@@ -91,5 +93,16 @@ export class DashboardController {
     },
   ) {
     return this.dashboard.inviteMember(orgId, user.userId, body);
+  }
+
+  @Delete('members/:memberUserId')
+  @HttpCode(204)
+  @RequireOrgRoles('owner', 'admin')
+  async removeMember(
+    @Param('orgId') orgId: string,
+    @Param('memberUserId') memberUserId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    await this.dashboard.removeMember(orgId, user.userId, memberUserId);
   }
 }

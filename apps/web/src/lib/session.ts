@@ -11,6 +11,43 @@ export const DEVICE_COOKIE = 'sika_device';
 
 const IS_PROD = process.env.NODE_ENV === 'production';
 
+const inflightRefreshes = new Map<
+  string,
+  Promise<{ accessToken: string; refreshToken: string } | null>
+>();
+
+/**
+ * Single-flight refresh per refresh token so two browser tabs refreshing
+ * concurrently share one /v1/auth/refresh call instead of racing.
+ */
+export async function singleFlightRefresh(
+  refreshToken: string,
+): Promise<{ accessToken: string; refreshToken: string } | null> {
+  const existing = inflightRefreshes.get(refreshToken);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = (async () => {
+    try {
+      const refRes = await fetch(`${API_BASE_URL}/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken }),
+      });
+      if (!refRes.ok) return null;
+      return (await refRes.json()) as { accessToken: string; refreshToken: string };
+    } catch {
+      return null;
+    } finally {
+      inflightRefreshes.delete(refreshToken);
+    }
+  })();
+
+  inflightRefreshes.set(refreshToken, promise);
+  return promise;
+}
+
 export function setSessionCookies(
   res: NextResponse,
   tokens: { accessToken: string; refreshToken: string },

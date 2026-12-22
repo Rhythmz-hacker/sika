@@ -14,6 +14,7 @@ const NAV_ITEMS = [
   { href: '/dashboard/payment-links', label: 'Payment Links' },
   { href: '/dashboard/developers', label: 'API & Webhooks' },
   { href: '/dashboard/team', label: 'Team' },
+  { href: '/dashboard/settings/security', label: 'Security' },
 ];
 
 function DashboardShell({ children }: { children: ReactNode }) {

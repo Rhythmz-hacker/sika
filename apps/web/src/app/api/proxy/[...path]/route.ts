@@ -5,6 +5,7 @@ import {
   clearSessionCookies,
   REFRESH_COOKIE,
   setSessionCookies,
+  singleFlightRefresh,
   verifyCsrf,
 } from '@/lib/session';
 
@@ -46,13 +47,8 @@ async function handleProxy(
   let rotatedTokens: { accessToken: string; refreshToken: string } | null = null;
 
   if (apiRes.status === 401 && refreshToken) {
-    const refRes = await fetch(`${API_BASE_URL}/v1/auth/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refreshToken }),
-    });
-    if (refRes.ok) {
-      rotatedTokens = (await refRes.json()) as { accessToken: string; refreshToken: string };
+    rotatedTokens = await singleFlightRefresh(refreshToken);
+    if (rotatedTokens) {
       accessToken = rotatedTokens.accessToken;
       apiRes = await doForward(accessToken);
     } else {
@@ -70,7 +66,10 @@ async function handleProxy(
     json = { message: text };
   }
 
-  const res = NextResponse.json(json, { status: apiRes.status });
+  const res =
+    apiRes.status === 204
+      ? new NextResponse(null, { status: 204 })
+      : NextResponse.json(json, { status: apiRes.status });
   if (rotatedTokens) {
     setSessionCookies(res, rotatedTokens);
   }

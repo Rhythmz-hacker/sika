@@ -1,10 +1,12 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   Inject,
   NotFoundException,
+  Param,
   Post,
   Query,
   Req,
@@ -111,8 +113,47 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(204)
-  async logout(@Body() body: { refreshToken: string }) {
-    await this.authService.logout(body.refreshToken);
+  async logout(@Body() body: { refreshToken?: string }, @Req() req: Request) {
+    let sessionId: string | undefined;
+    const authHeader = req.headers.authorization;
+    if (authHeader?.startsWith('Bearer ')) {
+      try {
+        sessionId = this.authService.verifyAccessToken(authHeader.slice(7).trim()).sessionId;
+      } catch {
+        // ignore expired token on logout
+      }
+    }
+    await this.authService.logout(body?.refreshToken, sessionId);
+  }
+
+  @Post('logout-all')
+  @HttpCode(204)
+  @UseGuards(JwtAuthGuard)
+  async logoutAll(@CurrentUser() user: AuthenticatedUser) {
+    await this.authService.logoutAll(user.userId);
+  }
+
+  @Get('sessions')
+  @UseGuards(JwtAuthGuard)
+  listSessions(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.listSessions(user.userId, user.sessionId);
+  }
+
+  @Delete('sessions/:id')
+  @HttpCode(204)
+  @UseGuards(JwtAuthGuard)
+  async revokeSession(@CurrentUser() user: AuthenticatedUser, @Param('id') id: string) {
+    await this.authService.revokeSession(user.userId, id);
+  }
+
+  @Post('change-password')
+  @HttpCode(204)
+  @UseGuards(JwtAuthGuard)
+  async changePassword(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { currentPassword: string; newPassword: string },
+  ) {
+    await this.authService.changePassword(user.userId, body.currentPassword, body.newPassword);
   }
 
   @Get('me')

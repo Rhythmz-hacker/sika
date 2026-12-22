@@ -315,7 +315,7 @@ export class DashboardService {
       `SELECT om.role, om.joined_at, u.id AS user_id, u.full_name, u.email, u.phone_e164
        FROM sika.organization_members om
        JOIN sika.users u ON u.id = om.user_id
-       WHERE om.organization_id = $1
+       WHERE om.organization_id = $1 AND om.removed_at IS NULL
        ORDER BY om.joined_at ASC`,
       [orgId],
     );
@@ -349,5 +349,21 @@ export class DashboardService {
       [orgId, email, phone, input.role, tokenHash, invitedBy],
     );
     return res.rows[0];
+  }
+
+  async removeMember(orgId: string, actorUserId: string, memberUserId: string) {
+    if (actorUserId === memberUserId) {
+      throw new BadRequestException('You cannot remove yourself from the organization');
+    }
+    const res = await this.pool.query(
+      `UPDATE sika.organization_members
+       SET removed_at = now()
+       WHERE organization_id = $1 AND user_id = $2 AND removed_at IS NULL
+       RETURNING user_id`,
+      [orgId, memberUserId],
+    );
+    if (res.rowCount === 0) {
+      throw new NotFoundException('Organization member not found');
+    }
   }
 }

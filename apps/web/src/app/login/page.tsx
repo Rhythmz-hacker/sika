@@ -1,10 +1,16 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { AdinkraDiamond, KenteStripe, SikaButton, SikaCard } from '@sika/ui';
 import { bffFetch } from '@/lib/browser-api';
+
+const REASON_MESSAGES: Record<string, string> = {
+  session_ended: 'Your session ended. Please sign in again.',
+  password_changed: 'Password updated. All sessions were signed out—please sign in with your new password.',
+  signed_out: 'You have been signed out.',
+};
 
 export default function LoginPage() {
   const router = useRouter();
@@ -12,8 +18,17 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [loginChallenge, setLoginChallenge] = useState<string | null>(null);
+  const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const reason = params.get('reason');
+    if (reason && REASON_MESSAGES[reason]) {
+      setNotice(REASON_MESSAGES[reason]);
+    }
+  }, []);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -81,6 +96,16 @@ export default function LoginPage() {
             Create account
           </Link>
         </div>
+
+        {notice && (
+          <div
+            role="status"
+            className="p-3 rounded-xl text-sm font-medium border"
+            style={{ backgroundColor: '#FBF7F0', borderColor: '#E2A72E', color: '#14201B' }}
+          >
+            {notice}
+          </div>
+        )}
 
         {error && (
           <div

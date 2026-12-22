@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AppState, Pressable, SafeAreaView, StyleSheet, Text, View } from 'react-native';
-import { walletFetch } from './lib/api';
+import { logoutMobile, walletFetch } from './lib/api';
 import {
+  clearTokens,
   getAccessToken,
   shouldLockAfterBackground,
   unlockWithBiometrics,
@@ -12,7 +13,7 @@ import { HomeScreen } from './screens/HomeScreen';
 import { ReceiveScreen } from './screens/ReceiveScreen';
 import { SendScreen } from './screens/SendScreen';
 
-type Screen = 'home' | 'send' | 'confirm' | 'receive' | 'activity';
+type Screen = 'signin' | 'home' | 'send' | 'confirm' | 'receive' | 'activity';
 
 export function App() {
   const [screen, setScreen] = useState<Screen>('home');
@@ -60,14 +61,27 @@ export function App() {
 
   const apiBaseUrl = process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:3001';
 
+  async function handleSignOut() {
+    await logoutMobile(apiBaseUrl);
+    setScreen('signin');
+  }
+
+  function handleSessionRevoked() {
+    void clearTokens();
+    setScreen('signin');
+  }
+
   async function handleLookup(identifier: string) {
     const token = await getAccessToken();
-    if (!token) return;
+    if (!token) {
+      setScreen('signin');
+      return;
+    }
     const data = await walletFetch<{ resolvedName: string; detail: string }>(
       apiBaseUrl,
       `/v1/wallet/lookup?identifier=${encodeURIComponent(identifier)}`,
       token,
-      { method: 'GET' },
+      { method: 'GET', onSessionRevoked: handleSessionRevoked },
     );
     setRecipient(data);
   }
@@ -75,9 +89,13 @@ export function App() {
   async function handleConfirmPin(pin: string) {
     if (!pendingSend) return;
     const token = await getAccessToken();
-    if (!token) return;
+    if (!token) {
+      setScreen('signin');
+      return;
+    }
     await walletFetch(apiBaseUrl, '/v1/wallet/p2p', token, {
       method: 'POST',
+      onSessionRevoked: handleSessionRevoked,
       body: JSON.stringify({
         recipientIdentifier: pendingSend.identifier,
         amountMinor: pendingSend.amountMinor.toString(),
@@ -110,6 +128,22 @@ export function App() {
   return (
     <SafeAreaView style={styles.root}>
       <View style={styles.body}>
+        {screen === 'signin' && (
+          <View style={styles.lockContainer}>
+            <Text style={styles.lockTitle}>Sign in to Sika</Text>
+            <Text style={styles.lockSub}>
+              Your session ended. Sign in again with your phone number and SMS code.
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setScreen('home')}
+              style={styles.unlockBtn}
+            >
+              <Text style={styles.unlockText}>Continue to Sign in</Text>
+            </Pressable>
+          </View>
+        )}
+
         {screen === 'home' && (
           <HomeScreen
             userName={userName}
@@ -117,6 +151,7 @@ export function App() {
             appState={appState}
             userHidden={userHidden}
             onToggleHide={() => setUserHidden((v) => !v)}
+            onSignOut={() => void handleSignOut()}
             onNavigate={(target) => {
               if (target === 'send' || target === 'receive' || target === 'activity') {
                 setScreen(target);

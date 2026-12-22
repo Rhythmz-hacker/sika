@@ -395,4 +395,22 @@ export class OpsController {
       req.headers['user-agent'],
     );
   }
+
+  @Post('users/:userId/suspend')
+  @HttpCode(200)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  suspendUser(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param('userId') userId: string,
+    @Body() body: { reason?: string },
+    @Req() req: Request,
+  ) {
+    return this.ops.suspendUser(
+      actor.userId,
+      userId,
+      body.reason ?? 'Suspended by ops',
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
 }

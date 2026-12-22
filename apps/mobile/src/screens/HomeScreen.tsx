@@ -11,6 +11,7 @@ export interface HomeScreenProps {
   userHidden: boolean;
   onToggleHide: () => void;
   onNavigate: (screen: 'send' | 'receive' | 'topup' | 'bills' | 'activity' | 'susu') => void;
+  onSignOut?: () => void;
   linkedAccounts: Array<{ id: string; label: string; last4: string }>;
   susuSummary?: { name: string; amountMinor: string; frequency: string; statusNote: string };
   recentItems: Array<{ id: string; title: string; subtitle: string; amountMinor: string; positive: boolean }>;
@@ -28,14 +29,26 @@ export function HomeScreen(props: HomeScreenProps) {
             <Text style={styles.greeting}>Maadwo,</Text>
             <Text style={styles.userName}>{props.userName}</Text>
           </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={hidden ? 'Show balance' : 'Hide balance'}
-            onPress={props.onToggleHide}
-            style={styles.eyeButton}
-          >
-            <Text style={styles.eyeText}>{hidden ? 'Show' : 'Hide'}</Text>
-          </Pressable>
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={hidden ? 'Show balance' : 'Hide balance'}
+              onPress={props.onToggleHide}
+              style={styles.eyeButton}
+            >
+              <Text style={styles.eyeText}>{hidden ? 'Show' : 'Hide'}</Text>
+            </Pressable>
+            {props.onSignOut && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Sign out"
+                onPress={props.onSignOut}
+                style={styles.eyeButton}
+              >
+                <Text style={styles.eyeText}>Sign out</Text>
+              </Pressable>
+            )}
+          </View>
         </View>
 
         <Text style={styles.balanceLabel}>Sika balance</Text>

@@ -265,4 +265,41 @@ test.describe('Sika Merchant Web E2E', () => {
     await expect(page.getByText(/Refund RF-/)).toBeVisible();
     await expectNoSeriousA11yIssues(page);
   });
+
+  test('5. sign out from header menu clears session and redirects to sign-in', async ({
+    page,
+    request,
+  }) => {
+    const tag = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
+    const creds = await createMerchantViaApi(request, tag);
+    await signInInBrowser(page, request, creds);
+
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await expect(page).toHaveURL(/\/login/);
+
+    await page.goto('/dashboard');
+    await expect(page).toHaveURL(/\/login/);
+  });
+
+  test('6. Settings > Security lists active sessions and signs out another device', async ({
+    page,
+    request,
+  }) => {
+    const tag = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
+    const creds = await createMerchantViaApi(request, tag);
+    await signInInBrowser(page, request, creds);
+
+    await page.goto('/dashboard/settings/security');
+    await expect(page.getByRole('heading', { name: 'Active sessions' })).toBeVisible();
+    await expect(page.getByText('Current', { exact: true })).toBeVisible();
+    await expectNoSeriousA11yIssues(page);
+
+    // Sign out the other session (created by createMerchantViaApi)
+    const signOutOtherBtns = page.locator('[data-testid^="session-row-"]').getByRole('button', {
+      name: 'Sign out',
+    });
+    await expect(signOutOtherBtns.first()).toBeVisible();
+    await signOutOtherBtns.first().click();
+    await expect(page.getByText('Device signed out and un-trusted.')).toBeVisible();
+  });
 });
