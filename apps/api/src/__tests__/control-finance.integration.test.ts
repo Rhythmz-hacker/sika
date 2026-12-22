@@ -270,4 +270,82 @@ describe('Sika Control Steps 4 & 5: Transactions & Finance (integration)', () =>
     );
     expect(balCheck.rows[0]!.debits).toBe(balCheck.rows[0]!.credits);
   });
+
+  it('Step 4 & 5 read access: refunds, disputes, transfers, bill payments, payment links, USSD sessions, and ledger explorer (support masked, none refused)', async () => {
+    const support = await createStaff('support');
+    const opsAdmin = await createStaff('ops_admin');
+    const nonStaffReg = await request(app.getHttpServer())
+      .post('/v1/auth/register')
+      .send({
+        fullName: 'Regular User',
+        email: `none-read-${Date.now()}@sika.gh`,
+        phone: `020${Date.now().toString().slice(-7)}`,
+        password: 'StrongPassword123!',
+      })
+      .expect(201);
+    const nonStaffToken = nonStaffReg.body.tokens.accessToken as string;
+
+    // Seed USSD session + wallet ledger account so support masking can be asserted
+    await pool.query(
+      `INSERT INTO sika.ussd_sessions (session_id, phone_e164, state)
+       VALUES ($1, '+233241234567', 'menu')`,
+      [`USSD-${Date.now()}`],
+    );
+    await pool.query(
+      `INSERT INTO sika.ledger_accounts (owner_type, owner_id, purpose, currency, livemode, normal_balance, name)
+       VALUES ('wallet', gen_random_uuid(), 'available', 'GHS', false, 'credit', 'Ama Secret Wallet')`,
+    );
+
+    // platform_role=none is refused on both endpoints
+    await request(app.getHttpServer())
+      .get('/v1/control/transactions/other')
+      .set('Authorization', `Bearer ${nonStaffToken}`)
+      .expect(403);
+    await request(app.getHttpServer())
+      .get('/v1/control/finance/ledger')
+      .set('Authorization', `Bearer ${nonStaffToken}`)
+      .expect(403);
+
+    // support can read all 6 other-transaction lists + ledger explorer with personal data masked
+    const supportOther = await request(app.getHttpServer())
+      .get('/v1/control/transactions/other')
+      .set('Authorization', `Bearer ${support.token}`)
+      .expect(200);
+    for (const key of [
+      'refunds',
+      'disputes',
+      'transfers',
+      'billPayments',
+      'paymentLinks',
+      'ussdSessions',
+    ]) {
+      expect(Array.isArray(supportOther.body[key])).toBe(true);
+    }
+    const maskedUssd = supportOther.body.ussdSessions.find(
+      (u: { phone_e164: string }) => u.phone_e164.includes('****'),
+    );
+    expect(maskedUssd).toBeTruthy();
+
+    const supportLedger = await request(app.getHttpServer())
+      .get('/v1/control/finance/ledger')
+      .set('Authorization', `Bearer ${support.token}`)
+      .expect(200);
+    expect(Array.isArray(supportLedger.body.accounts)).toBe(true);
+    expect(
+      supportLedger.body.accounts.some(
+        (a: { name: string }) => a.name === 'Wallet (masked)',
+      ),
+    ).toBe(true);
+
+    // ops_admin sees unmasked data
+    const opsOther = await request(app.getHttpServer())
+      .get('/v1/control/transactions/other')
+      .set('Authorization', `Bearer ${opsAdmin.token}`)
+      .expect(200);
+    expect(
+      opsOther.body.ussdSessions.some(
+        (u: { phone_e164: string }) => u.phone_e164 === '+233241234567',
+      ),
+    ).toBe(true);
+  });
 });

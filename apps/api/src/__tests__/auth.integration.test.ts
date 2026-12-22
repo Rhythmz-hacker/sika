@@ -614,7 +614,7 @@ describe('AuthModule (Phase 2 integration)', () => {
       .expect(200);
 
     await request(app.getHttpServer())
-      .post(`/v1/ops/users/${userId}/suspend`)
+      .post(`/v1/control/risk/users/${userId}/suspend`)
       .set('Authorization', `Bearer ${opsVer.body.tokens.accessToken as string}`)
       .send({ reason: 'Fraud check' })
       .expect(200);

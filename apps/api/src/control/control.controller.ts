@@ -1,20 +1,29 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   Inject,
   Param,
+  Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import type { Request } from 'express';
+import type { CurrencyCode } from '@sika/shared';
 import type { AuthenticatedUser } from '../auth/auth.types.js';
 import { CurrentUser, JwtAuthGuard } from '../auth/jwt-auth.guard.js';
+import { OpsService } from '../ops/ops.service.js';
 import { PlatformRoleGuard, RequirePlatformRoles } from '../ops/platform-role.guard.js';
 import { ControlFinanceService } from './control-finance.service.js';
+import { ControlOpsSysService } from './control-ops-sys.service.js';
+import { ControlRiskService } from './control-risk.service.js';
 import { ControlService } from './control.service.js';
 import { ControlTransactionsService } from './control-transactions.service.js';
+import { ControlWalletsSusuService } from './control-wallets-susu.service.js';
 
 @Controller('v1/control')
 @UseGuards(JwtAuthGuard, PlatformRoleGuard)
@@ -23,6 +32,10 @@ export class ControlController {
     @Inject(ControlService) private readonly control: ControlService,
     @Inject(ControlTransactionsService) private readonly txns: ControlTransactionsService,
     @Inject(ControlFinanceService) private readonly finance: ControlFinanceService,
+    @Inject(ControlRiskService) private readonly risk: ControlRiskService,
+    @Inject(ControlWalletsSusuService) private readonly walletsSusu: ControlWalletsSusuService,
+    @Inject(ControlOpsSysService) private readonly opsSys: ControlOpsSysService,
+    @Inject(OpsService) private readonly ops: OpsService,
   ) {}
 
   @Get('me')
@@ -179,8 +192,8 @@ export class ControlController {
 
   @Get('transactions/other')
   @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
-  listOtherTxns() {
-    return this.txns.listOtherTransactions();
+  listOtherTxns(@CurrentUser() user: AuthenticatedUser) {
+    return this.txns.listOtherTransactions(user.platformRole === 'support');
   }
 
   // ---- Step 5: Finance (maker-checker & role-gated) ----
@@ -260,9 +273,9 @@ export class ControlController {
   }
 
   @Get('finance/ledger')
-  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
-  getLedgerExplorer() {
-    return this.finance.getLedgerExplorer();
+  @RequirePlatformRoles('support', 'finance', 'ops_admin', 'super_admin')
+  getLedgerExplorer(@CurrentUser() user: AuthenticatedUser) {
+    return this.finance.getLedgerExplorer(user.platformRole === 'support');
   }
 
   @Post('finance/ledger/adjustments')
@@ -290,5 +303,414 @@ export class ControlController {
     @Body() body: { decision: 'approved' | 'rejected'; reason: string },
   ) {
     return this.finance.decideLedgerAdjustment(id, user.userId, body);
+  }
+
+  // ---- Step 6: Risk & Compliance ----
+  @Get('risk')
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  getRiskOverview() {
+    return this.risk.getRiskOverview();
+  }
+
+  @Post('risk/cases/:caseId/decide')
+  @HttpCode(200)
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  decideRiskCase(
+    @Param('caseId') caseId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { decision: 'approved' | 'rejected' | 'escalated'; reason: string },
+  ) {
+    return this.risk.decideReviewCase(caseId, user.userId, body.decision, body.reason);
+  }
+
+  @Patch('risk/rules/:ruleId')
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  updateRiskRule(
+    @Param('ruleId') ruleId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { active?: boolean; weight?: number; reason: string },
+  ) {
+    return this.risk.updateRiskRule(ruleId, user.userId, body);
+  }
+
+  @Post('risk/blocklist')
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  addBlocklist(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { kind: string; valueHash: string; reason: string; expiresAt?: string },
+  ) {
+    return this.risk.addBlocklistEntry(user.userId, body);
+  }
+
+  @Delete('risk/blocklist/:entryId')
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  removeBlocklist(
+    @Param('entryId') entryId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+  ) {
+    return this.risk.removeBlocklistEntry(entryId, user.userId, body?.reason ?? '');
+  }
+
+  @Post('risk/aml')
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  createAmlCase(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { subjectType: string; subjectId?: string; caseType: string; summary: string },
+  ) {
+    return this.risk.createAmlCase(user.userId, body);
+  }
+
+  @Post('risk/aml/:caseId/advance')
+  @HttpCode(200)
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  advanceAmlCase(
+    @Param('caseId') caseId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { status: 'review' | 'filed'; reason: string },
+  ) {
+    return this.risk.advanceAmlCase(caseId, user.userId, body.status, body.reason);
+  }
+
+  @Post('risk/privacy')
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  createPrivacyRequest(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { userId: string; requestType: 'export' | 'delete'; notes?: string },
+  ) {
+    return this.risk.createPrivacyRequest(user.userId, body);
+  }
+
+  @Post('risk/privacy/:reqId/complete')
+  @HttpCode(200)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  completePrivacyRequest(
+    @Param('reqId') reqId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { status: 'completed' | 'rejected'; notes: string },
+  ) {
+    return this.risk.completePrivacyRequest(reqId, user.userId, body.status, body.notes);
+  }
+
+  // ---- Step 7: Wallet Users & Susu ----
+  @Get('wallet-users')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  listWalletUsers(@CurrentUser() user: AuthenticatedUser) {
+    return this.walletsSusu.listWalletUsers(user.platformRole === 'support');
+  }
+
+  @Get('wallet-users/:userId')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  getWalletUser(@Param('userId') userId: string, @CurrentUser() user: AuthenticatedUser) {
+    return this.walletsSusu.getWalletUserProfile(userId, user.platformRole === 'support');
+  }
+
+  @Post('wallet-users/:userId/action')
+  @HttpCode(200)
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  walletUserAction(
+    @Param('userId') userId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body()
+    body: {
+      action: 'freeze' | 'unfreeze' | 'change_tier' | 'revoke_sessions' | 'untrust_device';
+      reason: string;
+      tier?: 'tier_0' | 'tier_1' | 'tier_2';
+      deviceId?: string;
+    },
+  ) {
+    return this.walletsSusu.walletUserAction(userId, user.userId, body.action, body);
+  }
+
+  @Post('wallet-users/:userId/reset-pin')
+  @HttpCode(200)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  resetWalletPin(
+    @Param('userId') userId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+  ) {
+    return this.walletsSusu.walletUserAction(userId, user.userId, 'reset_pin', body);
+  }
+
+  @Get('susu')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  listSusu() {
+    return this.walletsSusu.listSusuGroups();
+  }
+
+  @Post('susu/:groupId/freeze')
+  @HttpCode(200)
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  freezeSusu(
+    @Param('groupId') groupId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { freeze: boolean; reason: string },
+  ) {
+    return this.walletsSusu.freezeSusuGroup(groupId, user.userId, body.freeze, body.reason);
+  }
+
+  // ---- Step 8: Providers & Routing, Developer Traffic, System Health ----
+  @Get('providers')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  getProviders() {
+    return this.opsSys.getProvidersAndRouting();
+  }
+
+  @Patch('providers/routing-rules/:ruleId')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  updateRoutingRule(
+    @Param('ruleId') ruleId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { priority?: number; trafficPercent?: number; active?: boolean; reason: string },
+  ) {
+    return this.opsSys.updateRoutingRule(ruleId, user.userId, body);
+  }
+
+  @Post('providers/:providerId/breaker')
+  @HttpCode(200)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  toggleBreaker(
+    @Param('providerId') providerId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { active: boolean; reason: string },
+  ) {
+    return this.opsSys.toggleCircuitBreaker(providerId, user.userId, body.active, body.reason);
+  }
+
+  @Get('developers/traffic')
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  getDeveloperTraffic() {
+    return this.opsSys.getDeveloperTraffic();
+  }
+
+  @Get('system')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  getSystemHealth() {
+    return this.opsSys.getSystemHealth();
+  }
+
+  // ---- Step 9: Communications, Reports, Pricing, Settings ----
+  @Get('communications')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  getCommunications() {
+    return this.opsSys.getCommunications();
+  }
+
+  @Post('communications/templates')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  saveTemplate(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { key: string; channel: 'sms' | 'email'; locale?: string; subject?: string; body: string },
+  ) {
+    return this.opsSys.saveTemplate(user.userId, body);
+  }
+
+  @Post('communications/announcements')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  createAnnouncement(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { title: string; body: string; audience?: 'all' | 'merchants' | 'developers' | 'wallets' },
+  ) {
+    return this.opsSys.createAnnouncement(user.userId, body);
+  }
+
+  @Get('reports')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  getReports() {
+    return this.opsSys.getReportsSummary();
+  }
+
+  @Get('pricing')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  getPricing() {
+    return this.opsSys.getPricing();
+  }
+
+  @Patch('pricing/rules/:ruleId')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  updatePricingRule(
+    @Param('ruleId') ruleId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { percentBps?: number; fixedMinor?: number; minMinor?: number; capMinor?: number | null; reason: string },
+  ) {
+    return this.opsSys.updatePricingRule(ruleId, user.userId, body);
+  }
+
+  @Get('settings')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  getSettings(@CurrentUser() user: AuthenticatedUser) {
+    return this.opsSys.getSettings(user.platformRole, user.userId);
+  }
+
+  @Patch('settings/staff/:userId/role')
+  @RequirePlatformRoles('super_admin')
+  updateStaffRole(
+    @Param('userId') userId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { role: 'none' | 'support' | 'risk_analyst' | 'finance' | 'ops_admin' | 'super_admin'; reason: string },
+  ) {
+    return this.opsSys.updateStaffRole(userId, user.userId, body.role, body.reason);
+  }
+
+  @Patch('settings/config/:key')
+  @RequirePlatformRoles('super_admin')
+  updateSetting(
+    @Param('key') key: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { value: Record<string, unknown>; reason: string },
+  ) {
+    return this.opsSys.updatePlatformSetting(key, user.userId, body.value, body.reason);
+  }
+
+  @Post('settings/feature-flags')
+  @RequirePlatformRoles('super_admin')
+  requestFeatureFlag(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { flagKey: string; targetValue: boolean; reason: string },
+  ) {
+    return this.opsSys.requestFeatureFlag(user.userId, body.flagKey, body.targetValue, body.reason);
+  }
+
+  @Post('settings/feature-flags/:id/decide')
+  @HttpCode(200)
+  @RequirePlatformRoles('super_admin')
+  decideFeatureFlag(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { decision: 'approved' | 'rejected'; reason: string },
+  ) {
+    return this.opsSys.decideFeatureFlag(id, user.userId, body.decision, body.reason);
+  }
+
+  // ---- Operational actions migrated from retired /v1/ops ----
+  @Post('finance/settlements/run')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  runSettlementBatch(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body()
+    body: {
+      organizationId: string;
+      currency?: CurrencyCode;
+      livemode?: boolean;
+      periodStart: string;
+      periodEnd: string;
+    },
+    @Req() req: Request,
+  ) {
+    return this.ops.runSettlementBatch(actor.userId, body, req.ip, req.headers['user-agent']);
+  }
+
+  @Post('finance/payouts/:payoutId/send')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  sendPayout(
+    @Param('payoutId') payoutId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { livemode?: boolean },
+    @Req() req: Request,
+  ) {
+    return this.ops.sendPayout(payoutId, actor.userId, body?.livemode ?? true, req.ip, req.headers['user-agent']);
+  }
+
+  @Post('finance/payouts/:payoutId/paid')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  markPayoutPaid(
+    @Param('payoutId') payoutId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { livemode?: boolean },
+    @Req() req: Request,
+  ) {
+    return this.ops.markPayoutPaid(payoutId, actor.userId, body?.livemode ?? true, req.ip, req.headers['user-agent']);
+  }
+
+  @Post('finance/payouts/:payoutId/fail-or-return')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  failOrReturnPayout(
+    @Param('payoutId') payoutId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { status: 'failed' | 'returned'; reason?: string; livemode?: boolean },
+    @Req() req: Request,
+  ) {
+    return this.ops.failOrReturnPayout(
+      payoutId,
+      actor.userId,
+      body.status,
+      body.reason,
+      body.livemode ?? true,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
+
+  @Get('finance/reconciliation/runs/:runId/items')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  getReconItems(@Param('runId') runId: string) {
+    return this.ops.getReconItems(runId);
+  }
+
+  @Post('finance/reconciliation/runs')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  runReconciliation(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body()
+    body: {
+      providerCode: string;
+      kind?: 'intraday' | 'end_of_day';
+      periodStart: string;
+      periodEnd: string;
+      livemode?: boolean;
+      lines: Array<{
+        providerReference: string;
+        amountMinor: number | string;
+        feeMinor?: number | string;
+        currency?: string;
+        status?: string;
+        occurredAt?: string;
+      }>;
+    },
+    @Req() req: Request,
+  ) {
+    return this.ops.runReconciliation(actor.userId, body, req.ip, req.headers['user-agent']);
+  }
+
+  @Post('finance/pool/check')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  runDailyPoolCheck(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body()
+    body: {
+      currency?: CurrencyCode;
+      livemode?: boolean;
+      bankBalanceMinor: number | string;
+      inTransitMinor?: number | string;
+    },
+    @Req() req: Request,
+  ) {
+    return this.ops.runDailyPoolCheck(actor.userId, body, req.ip, req.headers['user-agent']);
+  }
+
+  @Post('risk/users/:userId/suspend')
+  @HttpCode(200)
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  suspendUser(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param('userId') userId: string,
+    @Body() body: { reason?: string },
+    @Req() req: Request,
+  ) {
+    return this.ops.suspendUser(actor.userId, userId, body.reason ?? 'Suspended by control', req.ip, req.headers['user-agent']);
+  }
+
+  @Get('system/staging-otps')
+  @RequirePlatformRoles('super_admin')
+  getStagingOtp(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Query('destination') destination: string,
+    @Req() req: Request,
+  ) {
+    return this.ops.getStagingOtpCode(actor.userId, destination, req.ip, req.headers['user-agent']);
   }
 }

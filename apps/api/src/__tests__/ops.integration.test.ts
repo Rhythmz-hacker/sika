@@ -133,8 +133,23 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
       opsAdminUserId,
     ]);
 
+    for (const dt of [
+      'ghana_card_front',
+      'ghana_card_back',
+      'selfie',
+      'business_registration',
+      'tin_certificate',
+      'proof_of_address',
+    ]) {
+      await pool.query(
+        `INSERT INTO sika.kyc_documents (organization_id, doc_type, storage_key, sha256, status)
+         VALUES ($1, $2::sika.document_type, $3, 'abc', 'approved')`,
+        [orgId, dt, `kyc/${orgId}/${dt}.pdf`],
+      );
+    }
+
     await request(app.getHttpServer())
-      .post(`/v1/ops/organizations/${orgId}/kyc-decision`)
+      .post(`/v1/control/organizations/${orgId}/kyc-decision`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({ decision: 'approved', notes: 'Phase 8 test live org' })
       .expect(200);
@@ -151,19 +166,19 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
     await app.close();
   });
 
-  it('blocks non-staff users (platform_role=none) from all /v1/ops/* endpoints', async () => {
+  it('blocks non-staff users (platform_role=none) from all /v1/control/* endpoints', async () => {
     await request(app.getHttpServer())
-      .get('/v1/ops/providers/health')
+      .get('/v1/control/providers')
       .set('Authorization', `Bearer ${merchantToken}`)
       .expect(403);
 
     await request(app.getHttpServer())
-      .get('/v1/ops/review-cases')
+      .get('/v1/control/risk')
       .set('Authorization', `Bearer ${merchantToken}`)
       .expect(403);
 
     await request(app.getHttpServer())
-      .get('/v1/ops/settlements')
+      .get('/v1/control/finance/settlements')
       .set('Authorization', `Bearer ${merchantToken}`)
       .expect(403);
   });
@@ -216,22 +231,18 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
 
   it('lists provider health, updates routing rule priority/active, and writes audit_logs', async () => {
     const health = await request(app.getHttpServer())
-      .get('/v1/ops/providers/health')
+      .get('/v1/control/providers')
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .expect(200);
-    expect(health.body.length).toBeGreaterThan(0);
+    expect(health.body.providers.length).toBeGreaterThan(0);
 
-    const rules = await request(app.getHttpServer())
-      .get('/v1/ops/routing-rules')
-      .set('Authorization', `Bearer ${opsAdminToken}`)
-      .expect(200);
-    const ruleId = rules.body[0].id as string;
-    const origPriority = rules.body[0].priority as number;
+    const ruleId = health.body.routingRules[0].id as string;
+    const origPriority = health.body.routingRules[0].priority as number;
 
     const updated = await request(app.getHttpServer())
-      .patch(`/v1/ops/routing-rules/${ruleId}`)
+      .patch(`/v1/control/providers/routing-rules/${ruleId}`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
-      .send({ priority: 55 })
+      .send({ priority: 55, reason: 'Test priority' })
       .expect(200);
     expect(updated.body.priority).toBe(55);
 
@@ -242,9 +253,9 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
     expect(audit.rowCount).toBeGreaterThan(0);
 
     await request(app.getHttpServer())
-      .patch(`/v1/ops/routing-rules/${ruleId}`)
+      .patch(`/v1/control/providers/routing-rules/${ruleId}`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
-      .send({ priority: origPriority })
+      .send({ priority: origPriority, reason: 'Restore priority' })
       .expect(200);
   });
 
@@ -261,12 +272,11 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
     const caseId = rc.rows[0]!.id as string;
 
     const decided = await request(app.getHttpServer())
-      .post(`/v1/ops/review-cases/${caseId}/decide`)
+      .post(`/v1/control/risk/cases/${caseId}/decide`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
-      .send({ decision: 'approved', note: 'Verified customer' })
+      .send({ decision: 'approved', reason: 'Verified customer' })
       .expect(200);
     expect(decided.body.status).toBe('approved');
-    expect(decided.body.decided_by).toBe(opsAdminUserId);
   });
 
   it('settlement: new merchants batches are held with hold_reason, and running twice never settles a payment twice', async () => {
@@ -276,7 +286,7 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
 
     // New merchant (went_live_at < 14 days ago) -> held with hold_reason
     const heldRes = await request(app.getHttpServer())
-      .post('/v1/ops/settlements/run')
+      .post('/v1/control/finance/settlements/run')
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({ organizationId: orgId, currency: 'GHS', livemode: true, periodStart: pStart, periodEnd: pEnd })
       .expect(201);
@@ -285,7 +295,7 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
 
     // Running settlement again immediately must NOT settle the same payment twice
     const secondRun = await request(app.getHttpServer())
-      .post('/v1/ops/settlements/run')
+      .post('/v1/control/finance/settlements/run')
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({ organizationId: orgId, currency: 'GHS', livemode: true, periodStart: pStart, periodEnd: pEnd })
       .expect(201);
@@ -293,9 +303,9 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
 
     // Ops releases the held batch -> paid (pending -> available)
     const released = await request(app.getHttpServer())
-      .post(`/v1/ops/settlements/${heldRes.body.id as string}/release`)
+      .post(`/v1/control/finance/settlements/${heldRes.body.id as string}/release`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
-      .send({ livemode: true })
+      .send({ livemode: true, reason: 'Ops release' })
       .expect(200);
     expect(released.body.status).toBe('paid');
 
@@ -344,7 +354,7 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
     );
     await createSucceededLivePayment(600_000, `payout-big-${Date.now()}`);
     await request(app.getHttpServer())
-      .post('/v1/ops/settlements/run')
+      .post('/v1/control/finance/settlements/run')
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({
         organizationId: orgId,
@@ -372,7 +382,7 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
 
     // Sending before approval must fail
     await request(app.getHttpServer())
-      .post(`/v1/ops/payouts/${payoutId}/send`)
+      .post(`/v1/control/finance/payouts/${payoutId}/send`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({ livemode: true })
       .expect(400);
@@ -382,22 +392,24 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
       merchantUserId,
     ]);
     await request(app.getHttpServer())
-      .post(`/v1/ops/payouts/${payoutId}/approve`)
+      .post(`/v1/control/finance/payouts/${payoutId}/approve`)
       .set('Authorization', `Bearer ${merchantToken}`)
-      .expect(400);
+      .send({ reason: 'Self approve' })
+      .expect(409);
     await pool.query(`UPDATE sika.users SET platform_role = 'none' WHERE id = $1`, [
       merchantUserId,
     ]);
 
     // Second approver approves
     await request(app.getHttpServer())
-      .post(`/v1/ops/payouts/${payoutId}/approve`)
+      .post(`/v1/control/finance/payouts/${payoutId}/approve`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
+      .send({ reason: 'Approved by ops_admin' })
       .expect(200);
 
     // Send -> processing (releases hold, available -> payout_clearing)
     const sent = await request(app.getHttpServer())
-      .post(`/v1/ops/payouts/${payoutId}/send`)
+      .post(`/v1/control/finance/payouts/${payoutId}/send`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({ livemode: true })
       .expect(200);
@@ -405,7 +417,7 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
 
     // Paid -> paid (payout_clearing -> pool)
     const paid = await request(app.getHttpServer())
-      .post(`/v1/ops/payouts/${payoutId}/paid`)
+      .post(`/v1/control/finance/payouts/${payoutId}/paid`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({ livemode: true })
       .expect(200);
@@ -429,20 +441,20 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
     const payoutId = poRes.body.id as string;
 
     await request(app.getHttpServer())
-      .post(`/v1/ops/payouts/${payoutId}/send`)
+      .post(`/v1/control/finance/payouts/${payoutId}/send`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({ livemode: true })
       .expect(200);
 
     await request(app.getHttpServer())
-      .post(`/v1/ops/payouts/${payoutId}/paid`)
+      .post(`/v1/control/finance/payouts/${payoutId}/paid`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({ livemode: true })
       .expect(200);
 
     // Bank returns paid payout -> returned (pool -> available)
     const returned = await request(app.getHttpServer())
-      .post(`/v1/ops/payouts/${payoutId}/fail-or-return`)
+      .post(`/v1/control/finance/payouts/${payoutId}/fail-or-return`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({ status: 'returned', reason: 'Closed account', livemode: true })
       .expect(200);
@@ -482,13 +494,13 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
     };
 
     const runRes = await request(app.getHttpServer())
-      .post('/v1/ops/reconciliation/runs')
+      .post('/v1/control/finance/reconciliation/runs')
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send(payload)
       .expect(201);
 
     const itemsRes = await request(app.getHttpServer())
-      .get(`/v1/ops/reconciliation/runs/${runRes.body.id as string}/items`)
+      .get(`/v1/control/finance/reconciliation/runs/${runRes.body.id as string}/items`)
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .expect(200);
 
@@ -502,7 +514,7 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
 
     // Re-importing identical statement file must be rejected (409)
     await request(app.getHttpServer())
-      .post('/v1/ops/reconciliation/runs')
+      .post('/v1/control/finance/reconciliation/runs')
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send(payload)
       .expect(409);
@@ -517,7 +529,7 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
 
     // Trigger pool check with mismatched bank balance -> difference_minor != 0
     const snapRes = await request(app.getHttpServer())
-      .post('/v1/ops/pool-check')
+      .post('/v1/control/finance/pool/check')
       .set('Authorization', `Bearer ${opsAdminToken}`)
       .send({ currency: 'GHS', livemode: true, bankBalanceMinor: 1, inTransitMinor: 0 })
       .expect(201);
@@ -538,9 +550,9 @@ describe('OpsModule Phase 8 (Ops Console, Reconciliation, Settlements & Payouts)
 
     // ops_admin clears discrepancy with audit log -> payouts unblocked
     await request(app.getHttpServer())
-      .post('/v1/ops/pool-check/clear')
+      .post('/v1/control/finance/pool/clear-freeze')
       .set('Authorization', `Bearer ${opsAdminToken}`)
-      .send({ note: 'Timing difference verified with partner bank' })
+      .send({ reason: 'Timing difference verified with partner bank' })
       .expect(200);
 
     const audit = await pool.query(

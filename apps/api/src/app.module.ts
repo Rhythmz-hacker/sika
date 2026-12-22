@@ -5,7 +5,7 @@ import { ControlModule } from './control/control.module.js';
 import { DatabaseModule } from './database/database.module.js';
 import { DeveloperModule } from './developer/developer.module.js';
 import { RequestIdMiddleware } from './developer/request-id.middleware.js';
-import { HealthController } from './health.controller.js';
+import { HealthController, SchemaReadinessMiddleware } from './health.controller.js';
 import { LedgerModule } from './ledger/ledger.module.js';
 import { OpsModule } from './ops/ops.module.js';
 import { OrganizationsModule } from './organizations/organizations.module.js';
@@ -34,5 +34,6 @@ import { WalletModule } from './wallet/wallet.module.js';
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {
     consumer.apply(RequestIdMiddleware).forRoutes('*');
+    consumer.apply(SchemaReadinessMiddleware).forRoutes('v1/(.*)');
   }
 }

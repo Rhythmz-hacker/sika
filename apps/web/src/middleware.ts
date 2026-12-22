@@ -36,6 +36,14 @@ async function verifyJwt(
 
 export async function middleware(req: NextRequest) {
   const { pathname, searchParams } = req.nextUrl;
+  if (pathname === '/ops' || pathname.startsWith('/ops/')) {
+    const url = req.nextUrl.clone();
+    url.pathname = '/control';
+    url.search = '';
+    const redir = NextResponse.redirect(url);
+    redir.headers.set('Cache-Control', 'no-store, private');
+    return redir;
+  }
   const accessToken = req.cookies.get(ACCESS_COOKIE)?.value;
   const refreshToken = req.cookies.get(REFRESH_COOKIE)?.value;
 

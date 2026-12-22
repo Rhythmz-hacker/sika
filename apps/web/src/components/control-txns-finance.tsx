@@ -26,7 +26,8 @@ interface PaymentTimeline {
   webhookDeliveries: Array<{ event_type: string; status: string | null; last_http_status: number | null }>;
 }
 
-export function ControlTransactionsPanel() {
+export function ControlTransactionsPanel({ platformRole }: { platformRole?: string }) {
+  const canQueryProvider = platformRole === 'ops_admin' || platformRole === 'super_admin';
   const [payments, setPayments] = useState<TxnPaymentRow[]>([]);
   const [timeline, setTimeline] = useState<PaymentTimeline | null>(null);
   const [other, setOther] = useState<{
@@ -112,9 +113,11 @@ export function ControlTransactionsPanel() {
             <h2 className="text-lg font-bold">
               Payment Timeline: {timeline.payment.reference} ({timeline.payment.status})
             </h2>
-            <button type="button" onClick={() => queryProvider(timeline.payment.id)} className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold cursor-pointer" style={{ borderColor: '#DDD2BE' }}>
-              Query provider now
-            </button>
+            {canQueryProvider && (
+              <button type="button" onClick={() => queryProvider(timeline.payment.id)} className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold cursor-pointer" style={{ borderColor: '#DDD2BE' }}>
+                Query provider now
+              </button>
+            )}
           </div>
           <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
             <div>

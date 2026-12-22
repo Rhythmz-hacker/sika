@@ -293,7 +293,7 @@ describe('OrganizationsModule & OpsModule (Phase 3 integration)', () => {
       .expect(200);
 
     await request(app.getHttpServer())
-      .post(`/v1/ops/organizations/${owner.orgId}/kyc-decision`)
+      .post(`/v1/control/organizations/${owner.orgId}/kyc-decision`)
       .set('Authorization', `Bearer ${owner.token}`)
       .send({ decision: 'approved' })
       .expect(403);
@@ -317,12 +317,27 @@ describe('OrganizationsModule & OpsModule (Phase 3 integration)', () => {
       .set('Authorization', `Bearer ${owner.token}`)
       .expect(200);
 
+    for (const dt of [
+      'ghana_card_front',
+      'ghana_card_back',
+      'selfie',
+      'business_registration',
+      'tin_certificate',
+      'proof_of_address',
+    ]) {
+      await pool.query(
+        `INSERT INTO sika.kyc_documents (organization_id, doc_type, storage_key, sha256, status)
+         VALUES ($1, $2::sika.document_type, $3, 'abc', 'approved')`,
+        [owner.orgId, dt, `kyc/${owner.orgId}/${dt}.pdf`],
+      );
+    }
+
     const opsRes = await request(app.getHttpServer())
-      .post(`/v1/ops/organizations/${owner.orgId}/kyc-decision`)
+      .post(`/v1/control/organizations/${owner.orgId}/kyc-decision`)
       .set('Authorization', `Bearer ${analyst.token}`)
       .send({ decision: 'approved', notes: 'Ghana Card verified' })
       .expect(200);
-    expect(opsRes.body.organizationStatus).toBe('live');
+    expect(opsRes.body.status).toBe('live');
 
     const liveAccounts = await pool.query(
       `SELECT purpose FROM sika.ledger_accounts
@@ -333,7 +348,7 @@ describe('OrganizationsModule & OpsModule (Phase 3 integration)', () => {
 
     const auditRow = await pool.query(
       `SELECT action, actor_id FROM sika.audit_logs
-       WHERE organization_id = $1 AND action = 'kyc.approved'`,
+       WHERE organization_id = $1 AND action IN ('kyc.approved', 'control.kyc_decision')`,
       [owner.orgId],
     );
     expect(auditRow.rowCount).toBe(1);

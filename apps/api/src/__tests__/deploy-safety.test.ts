@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
-import { HealthController } from '../health.controller.js';
+import { HealthController, getExpectedMigrationFiles } from '../health.controller.js';
 
 describe('Production config safety & /health', () => {
   const savedEnv = { ...process.env };
@@ -50,8 +50,24 @@ describe('Production config safety & /health', () => {
     expect(() => loadConfig()).toThrow(/OTP_CONSOLE_STUB=true is forbidden/);
   });
 
-  it('/health returns 200 when Postgres & Redis are up and 503 if either is down', async () => {
-    const healthyPool = { query: async () => ({ rows: [{ '?column?': 1 }] }) } as never;
+  it('/health returns 200 when Postgres, Redis & migrations are up and 503 if any is down or behind', async () => {
+    const expected = getExpectedMigrationFiles();
+    const healthyPool = {
+      query: async (sql: string) => {
+        if (sql.includes('schema_migrations')) {
+          return { rows: expected.map((filename) => ({ filename })) };
+        }
+        return { rows: [{ '?column?': 1 }] };
+      },
+    } as never;
+    const behindPool = {
+      query: async (sql: string) => {
+        if (sql.includes('schema_migrations')) {
+          return { rows: expected.slice(0, -1).map((filename) => ({ filename })) };
+        }
+        return { rows: [{ '?column?': 1 }] };
+      },
+    } as never;
     const healthyRedis = { ping: async () => 'PONG' } as never;
     const failingPool = {
       query: async () => {
@@ -65,12 +81,20 @@ describe('Production config safety & /health', () => {
     } as never;
 
     const okCtrl = new HealthController(healthyPool, healthyRedis);
-    await expect(okCtrl.check()).resolves.toEqual({ status: 'ok', db: 'up', redis: 'up' });
+    await expect(okCtrl.check()).resolves.toEqual({
+      status: 'ok',
+      db: 'up',
+      redis: 'up',
+      migrations: 'up',
+    });
 
     const dbDownCtrl = new HealthController(failingPool, healthyRedis);
     await expect(dbDownCtrl.check()).rejects.toBeInstanceOf(ServiceUnavailableException);
 
     const redisDownCtrl = new HealthController(healthyPool, failingRedis);
     await expect(redisDownCtrl.check()).rejects.toBeInstanceOf(ServiceUnavailableException);
+
+    const behindCtrl = new HealthController(behindPool, healthyRedis);
+    await expect(behindCtrl.check()).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 });

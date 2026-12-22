@@ -18,6 +18,12 @@ import {
 import { formatMinor } from '@sika/shared/money';
 import { AdinkraDiamond, KenteStripe, MoneyText, SikaButton, SikaCard } from '@sika/ui';
 import { ControlFinancePanel, ControlTransactionsPanel } from '@/components/control-txns-finance';
+import {
+  ControlProvidersSystemPanel,
+  ControlRiskPanel,
+  ControlStep9Panel,
+  ControlWalletsSusuPanel,
+} from '@/components/control-steps-6-9';
 import { bffFetch } from '@/lib/browser-api';
 
 interface ControlHome {
@@ -108,7 +114,18 @@ const PIE_COLORS = ['#E2A72E', '#0072B2', '#B4442B', '#0F3D2E'];
 export default function SikaControlPage() {
   const router = useRouter();
   const [role, setRole] = useState<string>('');
-  const [tab, setTab] = useState<'home' | 'merchants' | 'kyc' | 'developers' | 'transactions' | 'finance'>('home');
+  const [tab, setTab] = useState<
+    | 'home'
+    | 'merchants'
+    | 'kyc'
+    | 'developers'
+    | 'transactions'
+    | 'finance'
+    | 'risk'
+    | 'wallets'
+    | 'providers'
+    | 'step9'
+  >('home');
   const [days, setDays] = useState<7 | 30 | 90>(30);
   const [home, setHome] = useState<ControlHome | null>(null);
   const [merchants, setMerchants] = useState<MerchantRow[]>([]);
@@ -282,6 +299,10 @@ export default function SikaControlPage() {
               ['developers', 'Developers & Partners', devData?.goLiveRequests.length ?? 0],
               ['transactions', 'Transactions', null],
               ['finance', 'Finance', null],
+              ['risk', 'Risk & Compliance', null],
+              ['wallets', 'Wallets & Susu', null],
+              ['providers', 'Providers & System', null],
+              ['step9', 'Comms, Pricing & Settings', null],
             ] as const
           ).map(([id, label, badge]) => (
             <button
@@ -692,8 +713,12 @@ export default function SikaControlPage() {
             </div>
           )}
 
-          {tab === 'transactions' && <ControlTransactionsPanel />}
+          {tab === 'transactions' && <ControlTransactionsPanel platformRole={role} />}
           {tab === 'finance' && <ControlFinancePanel />}
+          {tab === 'risk' && <ControlRiskPanel />}
+          {tab === 'wallets' && <ControlWalletsSusuPanel platformRole={role} />}
+          {tab === 'providers' && <ControlProvidersSystemPanel />}
+          {tab === 'step9' && <ControlStep9Panel platformRole={role} />}
         </main>
       </div>
     </div>

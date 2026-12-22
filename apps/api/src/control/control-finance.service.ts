@@ -222,7 +222,7 @@ export class ControlFinanceService {
     });
   }
 
-  async getLedgerExplorer() {
+  async getLedgerExplorer(maskPersonal = false) {
     const [accounts, journals, adjustments] = await Promise.all([
       this.pool.query(
         `SELECT la.id, la.owner_type, la.owner_id, la.purpose, la.currency, la.livemode, la.normal_balance, la.name,
@@ -253,7 +253,13 @@ export class ControlFinanceService {
          LIMIT 30`,
       ),
     ]);
-    return { accounts: accounts.rows, journals: journals.rows, adjustments: adjustments.rows };
+    const maskedAccounts = maskPersonal
+      ? accounts.rows.map((a) => ({
+          ...a,
+          name: a.owner_type === 'wallet' ? 'Wallet (masked)' : a.name,
+        }))
+      : accounts.rows;
+    return { accounts: maskedAccounts, journals: journals.rows, adjustments: adjustments.rows };
   }
 
   async requestLedgerAdjustment(

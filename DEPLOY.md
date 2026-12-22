@@ -48,18 +48,25 @@ Create a Coolify project (e.g. `sika-dev` or `sika-prod`) and add three services
    - Set `MINIO_ROOT_USER` (`MINIO_ACCESS_KEY`) and `MINIO_ROOT_PASSWORD` (`MINIO_SECRET_KEY`).
    - Keep port `9000` internal (not exposed publicly). `StorageService` automatically creates the private `sika-kyc` bucket on first upload.
 
-### Step 2: Run Initial Migrations (One-Off)
-Never run the API as the `sika` owner role. Run migrations separately using `MIGRATION_DATABASE_URL`:
+### Step 2: Set Up the Separate Migration Service (`sika-migrate`)
+Never give `MIGRATION_DATABASE_URL` to the `sika-api` container. `sika-api` only connects as `sika_app` (`DATABASE_URL`). Instead, create a dedicated one-off migration service in Coolify:
 
-1. Deploy the API app (Step 3 below) or run a one-off container / Coolify **Execute Command** on the API service with `MIGRATION_DATABASE_URL` set:
-   ```bash
-   NODE_ENV=production MIGRATION_DATABASE_URL="postgresql://sika:<SIKA_OWNER_PASS>@<PG_HOST>:5432/sika" node scripts/migrate.mjs
-   ```
-2. After `0003_app_role.sql` runs, rotate the `sika_app` password in PostgreSQL so it does not use the dev password:
+1. In Coolify, click **New Resource → Application → Private Repository (GitHub App / Deploy Key)**.
+2. Name it `sika-migrate`, select `Rhythmz-hacker/sika`, branch **`dev`**.
+3. Build Pack: **Dockerfile**
+   - Dockerfile Location: `infra/coolify/Dockerfile.migrate`
+   - Docker Build Context: `.` (repository root)
+4. Environment Variables (set **only** these two):
+   - `NODE_ENV=production`
+   - `MIGRATION_DATABASE_URL=postgresql://sika:<SIKA_OWNER_PASS>@<PG_HOST>:5432/sika`
+5. In Coolify **Settings → Restart Policy**, set restart policy to `no` / one-off (it exits `0` once migrations finish).
+6. Run `sika-migrate` **before** deploying `sika-api` whenever a commit adds a file under `migrations/`.
+   - **Zero-downtime safety**: `sika-api` checks `sika.schema_migrations` against the `migrations/` folder baked into its image. If `sika.schema_migrations` is behind, `GET /health` returns **HTTP 503** (`migrations: "behind"`) and `/v1/*` refuses to serve traffic, so Coolify keeps the previous healthy container running until `sika-migrate` finishes.
+7. After `0003_app_role.sql` runs on initial setup, rotate the `sika_app` password in PostgreSQL so it does not use the dev password:
    ```sql
    ALTER ROLE sika_app WITH PASSWORD '<SIKA_APP_PASS>';
    ```
-   Make sure `DATABASE_URL` in Coolify uses `<SIKA_APP_PASS>`.
+   Make sure `DATABASE_URL` on `sika-api` uses `<SIKA_APP_PASS>`.
 
 ### Step 3: Add the API Application from GitHub
 1. In Coolify, click **New Resource → Application → Private Repository (GitHub App / Deploy Key)**.
@@ -78,5 +85,5 @@ Never run the API as the `sika` owner role. Run migrations separately using `MIG
 3. Verify deployment:
    ```bash
    curl -i https://api-dev.yourdomain.com/health
-   # Expected: HTTP/2 200  {"status":"ok","db":"up","redis":"up"}
+   # Expected: HTTP/2 200  {"status":"ok","db":"up","redis":"up","migrations":"up"}
    ```

@@ -141,7 +141,9 @@ export class ControlTransactionsService {
     };
   }
 
-  async listOtherTransactions() {
+  async listOtherTransactions(maskPersonal = false) {
+    const maskVal = (v: string | null) =>
+      !v || !maskPersonal ? v : v.length <= 4 ? '****' : `${v.slice(0, 4)}****${v.slice(-3)}`;
     const [refunds, disputes, transfers, billPayments, paymentLinks, ussdSessions, stuck] =
       await Promise.all([
         this.pool.query(
@@ -149,15 +151,15 @@ export class ControlTransactionsService {
            FROM sika.refunds r JOIN sika.payments p ON p.id = r.payment_id ORDER BY r.created_at DESC LIMIT 50`,
         ),
         this.pool.query(
-          `SELECT d.id, d.reference, d.amount_minor, d.status, d.due_at, d.created_at, p.reference AS payment_reference
-           FROM sika.disputes d JOIN sika.payments p ON p.id = d.payment_id ORDER BY d.created_at DESC LIMIT 50`,
+          `SELECT d.id, d.reason_code, d.amount_minor, d.status, d.evidence_due_at, d.opened_at, p.reference AS payment_reference
+           FROM sika.disputes d JOIN sika.payments p ON p.id = d.payment_id ORDER BY d.opened_at DESC LIMIT 50`,
         ),
         this.pool.query(
           `SELECT id, reference, kind, amount_minor, currency, status, created_at
            FROM sika.transfers ORDER BY created_at DESC LIMIT 50`,
         ),
         this.pool.query(
-          `SELECT id, reference, biller_id, account_ref, amount_minor, status, created_at
+          `SELECT id, reference, biller_id, customer_account, amount_minor, status, created_at
            FROM sika.bill_payments ORDER BY created_at DESC LIMIT 50`,
         ),
         this.pool.query(
@@ -165,8 +167,8 @@ export class ControlTransactionsService {
            FROM sika.payment_links pl JOIN sika.organizations o ON o.id = pl.organization_id ORDER BY pl.created_at DESC LIMIT 50`,
         ),
         this.pool.query(
-          `SELECT id, session_ref, phone_e164, state, created_at
-           FROM sika.ussd_sessions ORDER BY created_at DESC LIMIT 50`,
+          `SELECT id, session_id, phone_e164, state, started_at
+           FROM sika.ussd_sessions ORDER BY started_at DESC LIMIT 50`,
         ),
         this.pool.query(
           `SELECT id, reference, amount_minor, rail, status, created_at
@@ -180,9 +182,9 @@ export class ControlTransactionsService {
       refunds: refunds.rows,
       disputes: disputes.rows,
       transfers: transfers.rows,
-      billPayments: billPayments.rows,
+      billPayments: billPayments.rows.map((r) => ({ ...r, customer_account: maskVal(r.customer_account) })),
       paymentLinks: paymentLinks.rows,
-      ussdSessions: ussdSessions.rows,
+      ussdSessions: ussdSessions.rows.map((r) => ({ ...r, phone_e164: maskVal(r.phone_e164) })),
       stuckPayments: stuck.rows,
     };
   }
