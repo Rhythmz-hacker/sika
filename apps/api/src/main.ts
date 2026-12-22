@@ -6,6 +6,9 @@ import { loadConfig } from './config.js';
 async function bootstrap() {
   const config = loadConfig();
   const app = await NestFactory.create(AppModule, { rawBody: true });
+  const http = app.getHttpAdapter().getInstance();
+  http.disable('x-powered-by');
+  http.set('trust proxy', 1);
   app.enableShutdownHooks();
   await app.listen(config.port);
   console.log(`Sika API listening on port ${config.port}`);
