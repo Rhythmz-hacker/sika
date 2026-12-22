@@ -256,16 +256,14 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
     expect(reqRes.body.status).toBe('open');
   });
 
-  it('pays seeded billers (ecg_prepaid) and runs a full Susu cycle with automatic payout and balanced ledger', async () => {
-    // Top up userA again
+  it('pays seeded billers (ecg_prepaid) and balances ledger', async () => {
     await request(app.getHttpServer())
       .post('/v1/wallet/topup')
       .set('Authorization', `Bearer ${userAToken}`)
-      .set('Idempotency-Key', `wal-topup-susu-${Date.now()}`)
-      .send({ fundingSourceId: userAFundingId, amountMinor: 30000, livemode: false })
+      .set('Idempotency-Key', `wal-topup-bill-${Date.now()}`)
+      .send({ fundingSourceId: userAFundingId, amountMinor: 10000, livemode: false })
       .expect(201);
 
-    // List billers & pay ECG Prepaid
     const billers = await request(app.getHttpServer())
       .get('/v1/wallet/billers')
       .set('Authorization', `Bearer ${userAToken}`)
@@ -287,7 +285,17 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
     expect(billRes.body.status).toBe('succeeded');
     expect(billRes.body.token).toBeTruthy();
 
-    // Create Susu group (userA position 1, invite userB position 2)
+    await assertWholeLedgerBalanced();
+  });
+
+  it('runs a full Susu cycle with automatic payout and enforces PIN lockout', async () => {
+    await request(app.getHttpServer())
+      .post('/v1/wallet/topup')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `wal-topup-susu-${Date.now()}`)
+      .send({ fundingSourceId: userAFundingId, amountMinor: 20000, livemode: false })
+      .expect(201);
+
     const grpRes = await request(app.getHttpServer())
       .post('/v1/wallet/susu/groups')
       .set('Authorization', `Bearer ${userAToken}`)
@@ -301,7 +309,6 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
       .send({ phone: userBPhone, livemode: false })
       .expect(201);
 
-    // User A contributes -> cycle not complete yet
     const c1 = await request(app.getHttpServer())
       .post(`/v1/wallet/susu/groups/${groupId}/contribute`)
       .set('Authorization', `Bearer ${userAToken}`)
@@ -310,7 +317,6 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
       .expect(201);
     expect(c1.body.autoPaidOut).toBe(false);
 
-    // Check clear paid/unpaid record before userB pays
     const mid = await request(app.getHttpServer())
       .get(`/v1/wallet/susu/groups/${groupId}`)
       .set('Authorization', `Bearer ${userAToken}`)
@@ -318,7 +324,6 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
     expect(mid.body.members.find((m: { user_id: string }) => m.user_id === userAId).hasPaidCurrentCycle).toBe(true);
     expect(mid.body.members.find((m: { user_id: string }) => m.user_id === userBId).hasPaidCurrentCycle).toBe(false);
 
-    // User B contributes -> triggers automatic payout of 20,000 to User A (position 1)
     const c2 = await request(app.getHttpServer())
       .post(`/v1/wallet/susu/groups/${groupId}/contribute`)
       .set('Authorization', `Bearer ${userBToken}`)
@@ -327,7 +332,269 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
       .expect(201);
     expect(c2.body.autoPaidOut).toBe(true);
 
-    // Verify PIN lockout on 3 wrong PIN attempts (Phase 2 lockout reused: 401, 401, then 423 Locked)
+    await assertWholeLedgerBalanced();
+  });
+
+  it('reverses external MoMo send when provider fails after debiting, notifies user, and balances ledger', async () => {
+    await request(app.getHttpServer())
+      .post('/v1/wallet/topup')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `wal-topup-extfail-${Date.now()}`)
+      .send({ fundingSourceId: userAFundingId, amountMinor: 10000, livemode: false })
+      .expect(201);
+
+    const beforeSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    const beforeBal = beforeSum.body.wallet.balanceMinor as string;
+
+    // 0200000000 ends with SANDBOX_DECLINE_SUFFIX ('0000') -> fails after debiting
+    const failRes = await request(app.getHttpServer())
+      .post('/v1/wallet/send')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `wal-extfail-${Date.now()}`)
+      .send({ identifier: '0200000000', rail: 'telecel_cash', amountMinor: 5000, pin: pinA, livemode: false })
+      .expect(201);
+    expect(failRes.body.status).toBe('failed');
+
+    const afterSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(afterSum.body.wallet.balanceMinor).toBe(beforeBal);
+
+    const notifRes = await pool.query(
+      `SELECT template, channel FROM sika.notifications
+       WHERE user_id = $1 AND template = 'transfer_failed' ORDER BY created_at DESC LIMIT 1`,
+      [userAId],
+    );
+    expect(notifRes.rowCount).toBe(1);
+    expect(notifRes.rows[0]!.channel).toBe('sms');
+
+    await assertWholeLedgerBalanced();
+  });
+
+  it('handles top-up success and failure without crediting wallet on failure', async () => {
+    const beforeSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    const startBal = Number(beforeSum.body.wallet.balanceMinor);
+
+    // Success top-up
+    const okTop = await request(app.getHttpServer())
+      .post('/v1/wallet/topup')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `topup-ok-${Date.now()}`)
+      .send({ fundingSourceId: userAFundingId, amountMinor: 4000, livemode: false })
+      .expect(201);
+    expect(okTop.body.status).toBe('succeeded');
+
+    // Link a failing MoMo source (*0000) and attempt top-up -> failed, balance unchanged
+    const badFs = await request(app.getHttpServer())
+      .post('/v1/wallet/funding-sources')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .send({ rail: 'mtn_momo', accountNumber: '0244000000', livemode: false })
+      .expect(201);
+
+    const failTop = await request(app.getHttpServer())
+      .post('/v1/wallet/topup')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `topup-fail-${Date.now()}`)
+      .send({ fundingSourceId: badFs.body.id, amountMinor: 4000, livemode: false })
+      .expect(201);
+    expect(failTop.body.status).toBe('failed');
+
+    const afterSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(Number(afterSum.body.wallet.balanceMinor)).toBe(startBal + 4000);
+
+    await assertWholeLedgerBalanced();
+  });
+
+  it('handles withdrawal success, provider failure reversal, and insufficient balance', async () => {
+    const sumRes = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    const balBefore = Number(sumRes.body.wallet.balanceMinor);
+
+    // 1. Insufficient balance -> 400
+    await request(app.getHttpServer())
+      .post('/v1/wallet/withdraw')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `wd-insuff-${Date.now()}`)
+      .send({ fundingSourceId: userAFundingId, amountMinor: balBefore + 50000, pin: pinA, livemode: false })
+      .expect(400);
+
+    // 2. Success withdrawal
+    const okWd = await request(app.getHttpServer())
+      .post('/v1/wallet/withdraw')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `wd-ok-${Date.now()}`)
+      .send({ fundingSourceId: userAFundingId, amountMinor: 2000, pin: pinA, livemode: false })
+      .expect(201);
+    expect(okWd.body.status).toBe('succeeded');
+
+    // 3. Provider failure on withdrawal -> reversing journal restores balance + notifies user
+    const badFs = await request(app.getHttpServer())
+      .post('/v1/wallet/funding-sources')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .send({ rail: 'mtn_momo', accountNumber: '0244000000', livemode: false })
+      .expect(201);
+
+    const failWd = await request(app.getHttpServer())
+      .post('/v1/wallet/withdraw')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `wd-fail-${Date.now()}`)
+      .send({ fundingSourceId: badFs.body.id, amountMinor: 2000, pin: pinA, livemode: false })
+      .expect(201);
+    expect(failWd.body.status).toBe('failed');
+
+    const afterSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(Number(afterSum.body.wallet.balanceMinor)).toBe(balBefore - 2000);
+
+    await assertWholeLedgerBalanced();
+  });
+
+  it('handles Susu missed contributions: SMS reminder on due date, 2-day grace, partial payout, and owed tracking', async () => {
+    // Create a 2-member Susu group where userA pays and userB does NOT pay
+    const grpRes = await request(app.getHttpServer())
+      .post('/v1/wallet/susu/groups')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .send({ name: 'Accra Traders Susu', contributionMinor: 3000, frequency: 'weekly', livemode: false })
+      .expect(201);
+    const groupId = grpRes.body.id as string;
+
+    await request(app.getHttpServer())
+      .post(`/v1/wallet/susu/groups/${groupId}/invite`)
+      .set('Authorization', `Bearer ${userAToken}`)
+      .send({ phone: userBPhone, livemode: false })
+      .expect(201);
+
+    // Only userA pays 3000
+    await request(app.getHttpServer())
+      .post(`/v1/wallet/susu/groups/${groupId}/contribute`)
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `susu-miss-a-${Date.now()}`)
+      .send({ pin: pinA, livemode: false })
+      .expect(201);
+
+    // Set cycle 1 due_date to 2026-12-10
+    await pool.query(
+      `UPDATE sika.susu_cycles SET due_date = '2026-12-10' WHERE group_id = $1 AND cycle_number = 1`,
+      [groupId],
+    );
+
+    // On due date (2026-12-10): sends SMS reminder to unpaid member (userB), does NOT pay out yet
+    const dueRun = await request(app.getHttpServer())
+      .post('/v1/wallet/susu/process-due')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .send({ asOfDate: '2026-12-10', graceDays: 2 })
+      .expect(201);
+    expect(dueRun.body.remindersSent).toBeGreaterThanOrEqual(1);
+    expect(dueRun.body.cyclesPaidOut).toBe(0);
+
+    const remNotif = await pool.query(
+      `SELECT 1 FROM sika.notifications WHERE user_id = $1 AND template = 'susu_reminder'`,
+      [userBId],
+    );
+    expect(remNotif.rowCount).toBeGreaterThanOrEqual(1);
+
+    const beforePayout = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    const balBefore = Number(beforePayout.body.wallet.balanceMinor);
+
+    // After 2-day grace (2026-12-12): pays out collected 3000 to recipient (userA), records userB's 3000 as owed
+    const graceRun = await request(app.getHttpServer())
+      .post('/v1/wallet/susu/process-due')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .send({ asOfDate: '2026-12-12', graceDays: 2 })
+      .expect(201);
+    expect(graceRun.body.cyclesPaidOut).toBe(1);
+    expect(graceRun.body.owedRecorded).toBe(1);
+
+    const afterPayout = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(Number(afterPayout.body.wallet.balanceMinor)).toBe(balBefore + 3000);
+
+    // Group view clearly shows owed contribution for userB
+    const grpView = await request(app.getHttpServer())
+      .get(`/v1/wallet/susu/groups/${groupId}`)
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(grpView.body.owedContributions).toHaveLength(1);
+    expect(grpView.body.owedContributions[0].user_id).toBe(userBId);
+    expect(grpView.body.owedContributions[0].amount_minor).toBe('3000');
+    expect(grpView.body.members.find((m: { user_id: string }) => m.user_id === userBId).owedMinor).toBe('3000');
+
+    await assertWholeLedgerBalanced();
+  });
+
+  it('enforces monthly_out from wallet_tier_limits (resets on the 1st, Africa/Accra time)', async () => {
+    const sumRes = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    const walletId = sumRes.body.wallet.id as string;
+
+    const limRes = await pool.query(
+      `SELECT monthly_out_minor FROM sika.wallet_tier_limits WHERE tier = 'tier_0' AND currency = 'GHS'`,
+    );
+    const monthlyMax = Number(limRes.rows[0]!.monthly_out_minor);
+
+    // Seed a prior-month transfer (last day of previous month in Africa/Accra) -> must NOT count toward this month
+    const targetWalletId = (
+      await pool.query(`SELECT id FROM sika.wallets WHERE user_id = $1 AND livemode = false`, [userBId])
+    ).rows[0]!.id as string;
+    await pool.query(
+      `INSERT INTO sika.transfers
+         (reference, kind, from_wallet_id, to_wallet_id, amount_minor, currency, status, initiated_by, idempotency_key, created_at)
+       VALUES ($1, 'p2p', $2, $3, $4, 'GHS', 'succeeded', $5, $6,
+         (date_trunc('month', now() AT TIME ZONE 'Africa/Accra') AT TIME ZONE 'Africa/Accra') - interval '1 hour')`,
+      [`SK-PREVMO-${Date.now()}`, walletId, targetWalletId, monthlyMax, userAId, `prev-mo-${Date.now()}`],
+    );
+
+    // Seed transfers earlier in THIS Africa/Accra month (before today) so daily_out = 0 while monthly_out = monthlyMax - 1000
+    const thisMonthAlreadyRes = await pool.query(
+      `SELECT COALESCE(SUM(amount_minor), 0)::bigint AS s FROM sika.transfers
+       WHERE from_wallet_id = $1 AND status IN ('pending', 'succeeded')
+         AND created_at >= (date_trunc('month', now() AT TIME ZONE 'Africa/Accra') AT TIME ZONE 'Africa/Accra')`,
+      [walletId],
+    );
+    const already = Number(thisMonthAlreadyRes.rows[0]!.s);
+    const filler = Math.max(0, monthlyMax - 1000 - already);
+    if (filler > 0) {
+      await pool.query(
+        `INSERT INTO sika.transfers
+           (reference, kind, from_wallet_id, to_wallet_id, amount_minor, currency, status, initiated_by, idempotency_key, created_at)
+         VALUES ($1, 'p2p', $2, $3, $4, 'GHS', 'succeeded', $5, $6,
+           (date_trunc('month', now() AT TIME ZONE 'Africa/Accra') AT TIME ZONE 'Africa/Accra') + interval '1 second')`,
+        [`SK-CURMO-${Date.now()}`, walletId, targetWalletId, filler, userAId, `cur-mo-${Date.now()}`],
+      );
+    }
+
+    // Sending 2000 exceeds monthly_out_minor even though daily_out is below daily_out_minor
+    const overRes = await request(app.getHttpServer())
+      .post('/v1/wallet/send')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `wal-monthly-${Date.now()}`)
+      .send({ identifier: `@${userBTag}`, amountMinor: 2000, pin: pinA, livemode: false })
+      .expect(400);
+    expect(String(overRes.body.message)).toContain('monthly limit');
+  });
+
+  it('enforces wallet PIN lockout after 3 wrong attempts', async () => {
     for (let i = 0; i < 2; i++) {
       await request(app.getHttpServer())
         .post('/v1/wallet/send')
@@ -348,7 +615,5 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
       .set('Idempotency-Key', `locked-pin-${Date.now()}`)
       .send({ identifier: `@${userBTag}`, amountMinor: 100, pin: pinA, livemode: false })
       .expect(423);
-
-    await assertWholeLedgerBalanced();
   });
 });

@@ -12,6 +12,7 @@ import { LedgerError, LedgerService, withTransaction } from '@sika/ledger';
 import { SandboxAggregatorAdapter } from '@sika/providers';
 import {
   assertPositiveMinor,
+  decryptField,
   encryptField,
   generateReference,
   guessGhanaMobileRail,
@@ -130,8 +131,12 @@ export class WalletService {
 
     const usage = await client.query(
       `SELECT
-         COALESCE(SUM(amount_minor) FILTER (WHERE created_at >= date_trunc('day', now())), 0)::bigint AS daily_out,
-         COALESCE(SUM(amount_minor) FILTER (WHERE created_at >= date_trunc('month', now())), 0)::bigint AS monthly_out
+         COALESCE(SUM(amount_minor) FILTER (
+           WHERE created_at >= (date_trunc('day', now() AT TIME ZONE 'Africa/Accra') AT TIME ZONE 'Africa/Accra')
+         ), 0)::bigint AS daily_out,
+         COALESCE(SUM(amount_minor) FILTER (
+           WHERE created_at >= (date_trunc('month', now() AT TIME ZONE 'Africa/Accra') AT TIME ZONE 'Africa/Accra')
+         ), 0)::bigint AS monthly_out
        FROM sika.transfers
        WHERE from_wallet_id = $1 AND status IN ('pending', 'succeeded')`,
       [params.walletId],
@@ -299,19 +304,63 @@ export class WalletService {
         amountMinor,
       });
 
+      const fs = fsRes.rows[0]!;
+      const fsPhone = decryptField(
+        fs.account_number_ciphertext as Buffer,
+        this.config.encryptionKeyHex,
+      );
+
       const ref = generateReference('TP');
+      const extRes = await this.adapter.initiateCollection({
+        paymentReference: ref,
+        amountMinor,
+        currency: 'GHS',
+        rail: fs.rail as RailCode,
+        payerPhoneE164: fsPhone,
+      });
+
       const tRes = await client.query(
         `INSERT INTO sika.transfers
-           (reference, kind, to_wallet_id, funding_source_id, amount_minor, currency, note, initiated_by, idempotency_key)
-         VALUES ($1, 'topup', $2, $3, $4, 'GHS', 'Wallet top-up', $5, $6)
+           (reference, kind, to_wallet_id, funding_source_id, amount_minor, currency, note, provider_reference, initiated_by, idempotency_key)
+         VALUES ($1, 'topup', $2, $3, $4, 'GHS', 'Wallet top-up', $5, $6, $7)
          RETURNING *`,
-        [ref, wallet.id, input.fundingSourceId, amountMinor.toString(), userId, idem],
+        [
+          ref,
+          wallet.id,
+          input.fundingSourceId,
+          amountMinor.toString(),
+          extRes.providerReference,
+          userId,
+          idem,
+        ],
       );
       const transfer = tRes.rows[0]!;
 
       await client.query(`UPDATE sika.transfers SET status = 'pending' WHERE id = $1`, [transfer.id]);
+
+      if (extRes.status === 'failed') {
+        const failed = await client.query(
+          `UPDATE sika.transfers SET status = 'failed', completed_at = now() WHERE id = $1 RETURNING *`,
+          [transfer.id],
+        );
+        await client.query(
+          `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+           VALUES ($1, 'sms', $2, 'topup_failed', $3::jsonb)`,
+          [
+            userId,
+            fsPhone,
+            JSON.stringify({
+              reference: ref,
+              amountMinor: amountMinor.toString(),
+              reason: extRes.providerMessage || 'Provider declined top-up',
+            }),
+          ],
+        );
+        return failed.rows[0]!;
+      }
+
       const done = await client.query(
-        `UPDATE sika.transfers SET status = 'succeeded' WHERE id = $1 RETURNING *`,
+        `UPDATE sika.transfers SET status = 'succeeded', completed_at = now() WHERE id = $1 RETURNING *`,
         [transfer.id],
       );
 
@@ -434,19 +483,12 @@ export class WalletService {
         return done.rows[0]!;
       }
 
-      // External MoMo send via SandboxAggregatorAdapter
-      const extRes = await this.adapter.initiateCollection({
-        paymentReference: ref,
-        amountMinor,
-        currency: 'GHS',
-        rail: recipient.rail as RailCode,
-        payerPhoneE164: recipient.phoneE164 as string,
-      });
-
+      // External MoMo send via SandboxAggregatorAdapter:
+      // 1. Debit wallet immediately while transfer is pending
       const tRes = await client.query(
         `INSERT INTO sika.transfers
-           (reference, kind, from_wallet_id, external_rail, external_account_e164, recipient_name_resolved, amount_minor, currency, note, provider_reference, initiated_by, idempotency_key)
-         VALUES ($1, 'to_external_momo', $2, $3, $4, $5, $6, 'GHS', $7, $8, $9, $10)
+           (reference, kind, from_wallet_id, external_rail, external_account_e164, recipient_name_resolved, amount_minor, currency, note, initiated_by, idempotency_key)
+         VALUES ($1, 'to_external_momo', $2, $3, $4, $5, $6, 'GHS', $7, $8, $9)
          RETURNING *`,
         [
           ref,
@@ -456,17 +498,12 @@ export class WalletService {
           recipient.resolvedName,
           amountMinor.toString(),
           input.note ?? null,
-          extRes.providerReference,
           userId,
           idem,
         ],
       );
       const transfer = tRes.rows[0]!;
       await client.query(`UPDATE sika.transfers SET status = 'pending' WHERE id = $1`, [transfer.id]);
-      const done = await client.query(
-        `UPDATE sika.transfers SET status = 'succeeded' WHERE id = $1 RETURNING *`,
-        [transfer.id],
-      );
 
       const clearingAcct = await this.ledger.ensureAccount(client, {
         ownerType: 'provider',
@@ -479,7 +516,7 @@ export class WalletService {
         name: `Provider clearing (${livemode ? 'live' : 'test'} GHS)`,
       });
 
-      await this.ledger.postJournal(client, {
+      const origTx = await this.ledger.postJournal(client, {
         type: 'payout',
         description: `External MoMo send ${ref}`,
         currency: 'GHS',
@@ -492,6 +529,64 @@ export class WalletService {
           { accountId: clearingAcct.id, direction: 'credit', amountMinor },
         ],
       });
+
+      // 2. Call provider; if it fails after debiting, post reversing journal, mark failed, notify user
+      const extRes = await this.adapter.initiateCollection({
+        paymentReference: ref,
+        amountMinor,
+        currency: 'GHS',
+        rail: recipient.rail as RailCode,
+        payerPhoneE164: recipient.phoneE164 as string,
+      });
+
+      await client.query(
+        `UPDATE sika.transfers SET provider_reference = $1 WHERE id = $2`,
+        [extRes.providerReference, transfer.id],
+      );
+
+      if (extRes.status === 'failed') {
+        await this.ledger.postJournal(client, {
+          type: 'adjustment',
+          description: `Reversal of failed external MoMo send ${ref}`,
+          currency: 'GHS',
+          livemode,
+          sourceType: 'transfer',
+          sourceId: transfer.id as string,
+          idempotencyKey: `transfer:${transfer.id as string}:reversal`,
+          reversesId: origTx.id,
+          lines: [
+            { accountId: clearingAcct.id, direction: 'debit', amountMinor },
+            { accountId: senderWallet.ledger_account_id as string, direction: 'credit', amountMinor },
+          ],
+        });
+
+        const failed = await client.query(
+          `UPDATE sika.transfers SET status = 'failed', completed_at = now() WHERE id = $1 RETURNING *`,
+          [transfer.id],
+        );
+
+        const userRow = await client.query(`SELECT phone_e164 FROM sika.users WHERE id = $1`, [userId]);
+        await client.query(
+          `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+           VALUES ($1, 'sms', $2, 'transfer_failed', $3::jsonb)`,
+          [
+            userId,
+            (userRow.rows[0]?.phone_e164 as string | undefined) ?? (recipient.phoneE164 as string),
+            JSON.stringify({
+              reference: ref,
+              amountMinor: amountMinor.toString(),
+              recipient: recipient.resolvedName,
+              reason: extRes.providerMessage || 'Provider transfer failed',
+            }),
+          ],
+        );
+        return failed.rows[0]!;
+      }
+
+      const done = await client.query(
+        `UPDATE sika.transfers SET status = 'succeeded', completed_at = now() WHERE id = $1 RETURNING *`,
+        [transfer.id],
+      );
 
       return done.rows[0]!;
     });
@@ -527,7 +622,18 @@ export class WalletService {
       );
       if (fsRes.rowCount === 0) throw new NotFoundException('Funding source not found');
 
+      const fs = fsRes.rows[0]!;
+      const fsPhone = decryptField(
+        fs.account_number_ciphertext as Buffer,
+        this.config.encryptionKeyHex,
+      );
+
       const wallet = await this.ensureWallet(client, userId, livemode);
+      const bal = await this.ledger.getBalance(client, wallet.ledger_account_id as string);
+      if (bal.availableMinor < amountMinor) {
+        throw new BadRequestException('Insufficient wallet balance');
+      }
+
       await this.enforceTierLimits(client, {
         walletId: wallet.id as string,
         ledgerAccountId: wallet.ledger_account_id as string,
@@ -546,7 +652,7 @@ export class WalletService {
           ref,
           wallet.id,
           input.fundingSourceId,
-          fsRes.rows[0]!.resolved_name,
+          fs.resolved_name,
           amountMinor.toString(),
           userId,
           idem,
@@ -554,10 +660,6 @@ export class WalletService {
       );
       const transfer = tRes.rows[0]!;
       await client.query(`UPDATE sika.transfers SET status = 'pending' WHERE id = $1`, [transfer.id]);
-      const done = await client.query(
-        `UPDATE sika.transfers SET status = 'succeeded' WHERE id = $1 RETURNING *`,
-        [transfer.id],
-      );
 
       const poolAcct = await this.ledger.ensureAccount(client, {
         ownerType: 'platform',
@@ -570,8 +672,8 @@ export class WalletService {
         name: `Platform pool (${livemode ? 'live' : 'test'} GHS)`,
       });
 
-      await this.ledger.postJournal(client, {
-        type: 'payout',
+      const origTx = await this.ledger.postJournal(client, {
+        type: 'wallet_withdrawal',
         description: `Wallet withdrawal ${ref}`,
         currency: 'GHS',
         livemode,
@@ -583,6 +685,58 @@ export class WalletService {
           { accountId: poolAcct.id, direction: 'credit', amountMinor },
         ],
       });
+
+      const extRes = await this.adapter.initiateCollection({
+        paymentReference: ref,
+        amountMinor,
+        currency: 'GHS',
+        rail: fs.rail as RailCode,
+        payerPhoneE164: fsPhone,
+      });
+      await client.query(
+        `UPDATE sika.transfers SET provider_reference = $1 WHERE id = $2`,
+        [extRes.providerReference, transfer.id],
+      );
+
+      if (extRes.status === 'failed') {
+        await this.ledger.postJournal(client, {
+          type: 'adjustment',
+          description: `Reversal of failed withdrawal ${ref}`,
+          currency: 'GHS',
+          livemode,
+          sourceType: 'transfer',
+          sourceId: transfer.id as string,
+          idempotencyKey: `transfer:${transfer.id as string}:withdraw-reversal`,
+          reversesId: origTx.id,
+          lines: [
+            { accountId: poolAcct.id, direction: 'debit', amountMinor },
+            { accountId: wallet.ledger_account_id as string, direction: 'credit', amountMinor },
+          ],
+        });
+        const failed = await client.query(
+          `UPDATE sika.transfers SET status = 'failed', completed_at = now() WHERE id = $1 RETURNING *`,
+          [transfer.id],
+        );
+        await client.query(
+          `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+           VALUES ($1, 'sms', $2, 'withdrawal_failed', $3::jsonb)`,
+          [
+            userId,
+            fsPhone,
+            JSON.stringify({
+              reference: ref,
+              amountMinor: amountMinor.toString(),
+              reason: extRes.providerMessage || 'Withdrawal failed at provider',
+            }),
+          ],
+        );
+        return failed.rows[0]!;
+      }
+
+      const done = await client.query(
+        `UPDATE sika.transfers SET status = 'succeeded', completed_at = now() WHERE id = $1 RETURNING *`,
+        [transfer.id],
+      );
 
       return done.rows[0]!;
     });
@@ -839,6 +993,7 @@ export class WalletService {
       const contribRes = await client.query(
         `INSERT INTO sika.susu_contributions (cycle_id, user_id, amount_minor, paid_at)
          VALUES ($1, $2, $3, now())
+         ON CONFLICT (cycle_id, user_id) DO UPDATE SET paid_at = now()
          RETURNING *`,
         [cycle.id, userId, contributionMinor.toString()],
       );
@@ -875,7 +1030,7 @@ export class WalletService {
         [groupId],
       );
       const paidRes = await client.query(
-        `SELECT COUNT(*)::int AS paid_count FROM sika.susu_contributions WHERE cycle_id = $1`,
+        `SELECT COUNT(*)::int AS paid_count FROM sika.susu_contributions WHERE cycle_id = $1 AND paid_at IS NOT NULL`,
         [cycle.id],
       );
 
@@ -931,6 +1086,151 @@ export class WalletService {
     });
   }
 
+  async processSusuDueCycles(options?: { asOfDate?: string; graceDays?: number }) {
+    const graceDays =
+      options?.graceDays ?? Number(process.env.SUSU_GRACE_DAYS ?? 2);
+    const asOfDateSql = options?.asOfDate ? `$1::date` : `(now() AT TIME ZONE 'Africa/Accra')::date`;
+    const baseParams: unknown[] = options?.asOfDate ? [options.asOfDate] : [];
+
+    return withTransaction(this.pool, async (client) => {
+      const dueCycles = await client.query(
+        `SELECT sc.*, sg.name AS group_name, sg.contribution_minor, sg.pot_ledger_account_id, sg.created_by,
+                la.livemode
+         FROM sika.susu_cycles sc
+         JOIN sika.susu_groups sg ON sg.id = sc.group_id
+         JOIN sika.ledger_accounts la ON la.id = sg.pot_ledger_account_id
+         WHERE sc.paid_out_at IS NULL
+           AND sc.due_date <= ${asOfDateSql}
+           AND sg.status = 'active'
+         ORDER BY sc.due_date ASC
+         FOR UPDATE OF sc`,
+        baseParams,
+      );
+
+      let remindersSent = 0;
+      let cyclesPaidOut = 0;
+      let owedRecorded = 0;
+
+      for (const cycle of dueCycles.rows) {
+        const membersRes = await client.query(
+          `SELECT sm.user_id, sm.wallet_id, sm.payout_position, u.phone_e164, u.full_name
+           FROM sika.susu_members sm
+           JOIN sika.users u ON u.id = sm.user_id
+           WHERE sm.group_id = $1 AND sm.left_at IS NULL
+           ORDER BY sm.payout_position ASC`,
+          [cycle.group_id],
+        );
+
+        const paidRes = await client.query(
+          `SELECT user_id, amount_minor FROM sika.susu_contributions
+           WHERE cycle_id = $1 AND paid_at IS NOT NULL`,
+          [cycle.id],
+        );
+        const paidSet = new Set(paidRes.rows.map((r) => r.user_id as string));
+        const unpaidMembers = membersRes.rows.filter((m) => !paidSet.has(m.user_id as string));
+
+        // 1. Send SMS reminders on/after due date to unpaid members (deduped per cycle+user)
+        for (const unpaid of unpaidMembers) {
+          const alreadyReminded = await client.query(
+            `SELECT 1 FROM sika.notifications
+             WHERE user_id = $1 AND template = 'susu_reminder'
+               AND variables->>'cycleId' = $2
+             LIMIT 1`,
+            [unpaid.user_id, cycle.id],
+          );
+          if (alreadyReminded.rowCount === 0) {
+            await client.query(
+              `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+               VALUES ($1, 'sms', $2, 'susu_reminder', $3::jsonb)`,
+              [
+                unpaid.user_id,
+                unpaid.phone_e164,
+                JSON.stringify({
+                  groupId: cycle.group_id,
+                  groupName: cycle.group_name,
+                  cycleId: cycle.id,
+                  cycleNumber: cycle.cycle_number,
+                  amountMinor: String(cycle.contribution_minor),
+                }),
+              ],
+            );
+            remindersSent++;
+          }
+        }
+
+        // 2. Check if grace period has elapsed: asOfDate >= due_date + graceDays
+        const graceCheck = await client.query(
+          `SELECT (${asOfDateSql} >= ($${baseParams.length + 1}::date + $${baseParams.length + 2}::int)) AS past_grace`,
+          [...baseParams, cycle.due_date, graceDays],
+        );
+        if (!graceCheck.rows[0]?.past_grace) continue;
+
+        // Record each missing contribution as owed (paid_at = NULL)
+        for (const unpaid of unpaidMembers) {
+          const ins = await client.query(
+            `INSERT INTO sika.susu_contributions (cycle_id, user_id, amount_minor, paid_at)
+             VALUES ($1, $2, $3, NULL)
+             ON CONFLICT (cycle_id, user_id) DO NOTHING`,
+            [cycle.id, unpaid.user_id, String(cycle.contribution_minor)],
+          );
+          if (ins.rowCount && ins.rowCount > 0) owedRecorded++;
+        }
+
+        // Pay out whatever was collected to that turn's recipient
+        const collectedMinor = paidRes.rows.reduce(
+          (sum, r) => sum + toMinorUnits(r.amount_minor as string),
+          0n,
+        );
+        if (collectedMinor > 0n) {
+          const recipientWallet = await this.ensureWallet(
+            client,
+            cycle.recipient_user_id as string,
+            Boolean(cycle.livemode),
+          );
+          await this.ledger.postJournal(client, {
+            type: 'susu_payout',
+            description: `Susu payout ${cycle.group_name as string} cycle ${cycle.cycle_number as number} (after grace)`,
+            currency: 'GHS',
+            livemode: Boolean(cycle.livemode),
+            sourceType: 'susu_cycle',
+            sourceId: cycle.id as string,
+            idempotencyKey: `susu_cycle:${cycle.id as string}:payout`,
+            lines: [
+              {
+                accountId: cycle.pot_ledger_account_id as string,
+                direction: 'debit',
+                amountMinor: collectedMinor,
+              },
+              {
+                accountId: recipientWallet.ledger_account_id as string,
+                direction: 'credit',
+                amountMinor: collectedMinor,
+              },
+            ],
+          });
+        }
+
+        await client.query(`UPDATE sika.susu_cycles SET paid_out_at = now() WHERE id = $1`, [
+          cycle.id,
+        ]);
+
+        const nextCycleNum = (cycle.cycle_number as number) + 1;
+        const nextMember = membersRes.rows[(nextCycleNum - 1) % membersRes.rows.length];
+        if (nextMember) {
+          await client.query(
+            `INSERT INTO sika.susu_cycles (group_id, cycle_number, due_date, recipient_user_id)
+             VALUES ($1, $2, ($3::date + 7), $4)
+             ON CONFLICT (group_id, cycle_number) DO NOTHING`,
+            [cycle.group_id, nextCycleNum, cycle.due_date, nextMember.user_id],
+          );
+        }
+        cyclesPaidOut++;
+      }
+
+      return { remindersSent, cyclesPaidOut, owedRecorded, graceDays };
+    });
+  }
+
   async getSusuGroup(groupId: string) {
     const gRes = await this.pool.query(`SELECT * FROM sika.susu_groups WHERE id = $1`, [groupId]);
     if (gRes.rowCount === 0) throw new NotFoundException('Susu group not found');
@@ -951,10 +1251,27 @@ export class WalletService {
     const currentCycle = cycles.rows.find((c) => !c.paid_out_at) ?? cycles.rows[cycles.rows.length - 1];
     const contribs = currentCycle
       ? await this.pool.query(
-          `SELECT user_id, amount_minor, paid_at FROM sika.susu_contributions WHERE cycle_id = $1`,
+          `SELECT user_id, amount_minor, paid_at FROM sika.susu_contributions
+           WHERE cycle_id = $1 AND paid_at IS NOT NULL`,
           [currentCycle.id],
         )
       : { rows: [] };
+
+    const owedRes = await this.pool.query(
+      `SELECT sc.cycle_id, cy.cycle_number, sc.user_id, u.full_name, sc.amount_minor::text AS amount_minor
+       FROM sika.susu_contributions sc
+       JOIN sika.susu_cycles cy ON cy.id = sc.cycle_id
+       JOIN sika.users u ON u.id = sc.user_id
+       WHERE cy.group_id = $1 AND sc.paid_at IS NULL
+       ORDER BY cy.cycle_number ASC, u.full_name ASC`,
+      [groupId],
+    );
+
+    const owedByUser = new Map<string, bigint>();
+    for (const row of owedRes.rows) {
+      const prev = owedByUser.get(row.user_id as string) ?? 0n;
+      owedByUser.set(row.user_id as string, prev + toMinorUnits(row.amount_minor as string));
+    }
 
     const paidUserIds = new Set(contribs.rows.map((r) => r.user_id as string));
     return {
@@ -963,7 +1280,9 @@ export class WalletService {
       members: members.rows.map((m) => ({
         ...m,
         hasPaidCurrentCycle: paidUserIds.has(m.user_id as string),
+        owedMinor: (owedByUser.get(m.user_id as string) ?? 0n).toString(),
       })),
+      owedContributions: owedRes.rows,
       cycles: cycles.rows,
     };
   }
