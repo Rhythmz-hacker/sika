@@ -14,6 +14,7 @@ export interface AppConfig {
   minioSecretKey: string;
   minioBucket: string;
   sandboxCallbackSecret: string;
+  paystackSecretKey: string;
 }
 
 const DEV_DEFAULTS = new Set([
@@ -81,6 +82,7 @@ export function loadConfig(): AppConfig {
       minioSecretKey,
       minioBucket: process.env.MINIO_BUCKET ?? 'sika-kyc',
       sandboxCallbackSecret: process.env.SANDBOX_CALLBACK_SECRET ?? '',
+      paystackSecretKey: process.env.PAYSTACK_SECRET_KEY ?? '',
     };
   }
 
@@ -107,5 +109,6 @@ export function loadConfig(): AppConfig {
     minioBucket: process.env.MINIO_BUCKET ?? 'sika-kyc',
     sandboxCallbackSecret:
       process.env.SANDBOX_CALLBACK_SECRET ?? 'sika-dev-sandbox-callback-secret',
+    paystackSecretKey: process.env.PAYSTACK_SECRET_KEY ?? '',
   };
 }

@@ -1,7 +1,11 @@
 import https from 'node:https';
 import type pg from 'pg';
 import { LedgerService, withTransaction } from '@sika/ledger';
-import { SandboxAggregatorAdapter, type PaymentProviderAdapter } from '@sika/providers';
+import {
+  PaystackAdapter,
+  SandboxAggregatorAdapter,
+  type PaymentProviderAdapter,
+} from '@sika/providers';
 import {
   decryptField,
   signHmacSha256,
@@ -89,9 +93,12 @@ export class WorkerService {
     private readonly transport: WebhookTransport = defaultHttpsTransport,
   ) {
     const sandbox = new SandboxAggregatorAdapter();
+    const paystack = new PaystackAdapter({ secretKey: process.env.PAYSTACK_SECRET_KEY ?? '' });
     this.adapters = new Map<string, PaymentProviderAdapter>([
       ['SandboxAggregatorAdapter', sandbox],
       ['sandbox_aggregator', sandbox],
+      ['PaystackAdapter', paystack],
+      ['paystack', paystack],
     ]);
   }
 

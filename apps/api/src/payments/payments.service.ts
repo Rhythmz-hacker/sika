@@ -8,7 +8,11 @@ import {
 import type pg from 'pg';
 import { Redis } from 'ioredis';
 import { LedgerService, withTransaction } from '@sika/ledger';
-import { SandboxAggregatorAdapter, type PaymentProviderAdapter } from '@sika/providers';
+import {
+  PaystackAdapter,
+  SandboxAggregatorAdapter,
+  type PaymentProviderAdapter,
+} from '@sika/providers';
 import {
   assertPositiveMinor,
   calculateFeeMinor,
@@ -45,9 +49,12 @@ export class PaymentsService {
     @Inject(LedgerService) private readonly ledger: LedgerService,
   ) {
     const sandbox = new SandboxAggregatorAdapter();
+    const paystack = new PaystackAdapter({ secretKey: this.config.paystackSecretKey });
     this.adapters = new Map<string, PaymentProviderAdapter>([
       ['SandboxAggregatorAdapter', sandbox],
       ['sandbox_aggregator', sandbox],
+      ['PaystackAdapter', paystack],
+      ['paystack', paystack],
     ]);
   }
 
@@ -543,14 +550,23 @@ export class PaymentsService {
     const provider = provRes.rows[0]!;
     const adapter = this.getAdapter(provider.adapter_class as string);
 
+    const callbackSecret =
+      provider.adapter_class === 'PaystackAdapter'
+        ? this.config.paystackSecretKey
+        : this.config.sandboxCallbackSecret;
+
     const signatureValid = adapter.verifyCallbackSignature(
       headers,
       rawBodyString,
-      this.config.sandboxCallbackSecret,
+      callbackSecret,
     );
 
     const parsedRef =
-      typeof body.providerReference === 'string' ? body.providerReference : null;
+      typeof body.providerReference === 'string'
+        ? body.providerReference
+        : typeof (body.data as Record<string, unknown> | undefined)?.reference === 'string'
+          ? String((body.data as Record<string, unknown>).reference)
+          : null;
 
     // Store raw callback BEFORE processing or rejecting
     const ins = await this.pool.query(
@@ -565,6 +581,7 @@ export class PaymentsService {
         JSON.stringify({
           'content-type': headers['content-type'] ?? null,
           'x-sika-sandbox-signature': headers['x-sika-sandbox-signature'] ?? null,
+          'x-paystack-signature': headers['x-paystack-signature'] ?? null,
         }),
         JSON.stringify(body),
       ],
