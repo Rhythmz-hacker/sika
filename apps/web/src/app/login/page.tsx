@@ -30,9 +30,10 @@ export default function LoginPage() {
       return;
     }
     // Also redirect away if a valid session exists (e.g. browser Back / bfcache)
-    void bffFetch('/api/proxy/auth/me').then((res) => {
+    void bffFetch<{ platformRole?: string }>('/api/proxy/auth/me').then((res) => {
       if (res.ok) {
-        router.replace('/dashboard');
+        const isStaff = res.data?.platformRole && res.data.platformRole !== 'none';
+        router.replace(isStaff ? '/control' : '/dashboard');
       }
     });
   }, [router]);
@@ -61,7 +62,9 @@ export default function LoginPage() {
         return;
       }
 
-      router.replace('/dashboard');
+      const meRes = await bffFetch<{ platformRole?: string }>('/api/proxy/auth/me');
+      const isStaff = meRes.ok && meRes.data?.platformRole && meRes.data.platformRole !== 'none';
+      router.replace(isStaff ? '/control' : '/dashboard');
     } finally {
       setLoading(false);
     }
@@ -84,7 +87,9 @@ export default function LoginPage() {
         setError(res.data?.message ?? 'Invalid OTP code');
         return;
       }
-      router.replace('/dashboard');
+      const meRes = await bffFetch<{ platformRole?: string }>('/api/proxy/auth/me');
+      const isStaff = meRes.ok && meRes.data?.platformRole && meRes.data.platformRole !== 'none';
+      router.replace(isStaff ? '/control' : '/dashboard');
     } finally {
       setLoading(false);
     }

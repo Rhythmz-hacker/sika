@@ -102,7 +102,7 @@ test.describe('Part 3: /console, /control & middleware E2E', () => {
     await page.fill('input[name="identifier"]', email);
     await page.fill('input[name="password"]', password);
     await page.click('button[type="submit"]');
-    await page.waitForURL('**/dashboard');
+    await page.waitForURL(/\/(control|dashboard)/);
 
     await page.goto('/control');
     await expect(page.getByRole('heading', { name: 'Command Centre' })).toBeVisible();
@@ -212,7 +212,7 @@ test.describe('Part 3: /console, /control & middleware E2E', () => {
         const { code } = (await otpRes.json()) as { code: string };
         await page.fill('input[name="otpCode"]', code);
         await page.click('button[type="submit"]');
-        await page.waitForURL('**/dashboard');
+        await page.waitForURL(/\/(control|dashboard)/);
       }
 
       // 1. support sees timeline but NOT Query provider now
@@ -290,7 +290,7 @@ test.describe('Part 3: /console, /control & middleware E2E', () => {
       const { code } = (await otpRes.json()) as { code: string };
       await page.fill('input[name="otpCode"]', code);
       await page.click('button[type="submit"]');
-      await page.waitForURL('**/dashboard');
+      await page.waitForURL(/\/(control|dashboard)/);
 
       await page.goto('/control');
       await page.getByRole('button', { name: 'Finance' }).click();
@@ -338,7 +338,7 @@ test.describe('Part 3: /console, /control & middleware E2E', () => {
       const { code } = (await otpRes.json()) as { code: string };
       await page.fill('input[name="otpCode"]', code);
       await page.click('button[type="submit"]');
-      await page.waitForURL('**/dashboard');
+      await page.waitForURL(/\/(control|dashboard)/);
 
       await page.goto('/control');
       // Risk & Compliance is refused for support (403 alert)

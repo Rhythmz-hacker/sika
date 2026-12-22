@@ -29,6 +29,12 @@ function DashboardShell({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!loading && isDevOnly && org) {
       router.replace(`/console?orgId=${encodeURIComponent(org.id)}`);
+    } else if (!loading && !org) {
+      void bffFetch<{ platformRole?: string }>('/api/proxy/auth/me').then((res) => {
+        if (res.ok && res.data?.platformRole && res.data.platformRole !== 'none') {
+          router.replace('/control');
+        }
+      });
     }
   }, [loading, isDevOnly, org, router]);
 
