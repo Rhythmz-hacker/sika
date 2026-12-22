@@ -124,6 +124,12 @@ test.describe('Part 3: /console, /control & middleware E2E', () => {
 
     await page.getByRole('button', { name: /Developers & Partners/ }).click();
     await expect(page.getByRole('heading', { name: 'Developers & Partners' })).toBeVisible();
+
+    await page.getByRole('button', { name: /^Transactions$/ }).click();
+    await expect(page.getByRole('heading', { name: 'Transactions' })).toBeVisible();
+
+    await page.getByRole('button', { name: /^Finance$/ }).click();
+    await expect(page.getByRole('heading', { name: 'Finance & Treasury' })).toBeVisible();
   });
 
   test('4. account switcher switches between merchant and developer consoles, and developer-only login never sees merchant pages', async ({

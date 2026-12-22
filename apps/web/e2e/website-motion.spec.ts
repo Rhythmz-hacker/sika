@@ -18,16 +18,12 @@ test.describe('Part 4: Website Motion Graphics, Calculator & Accessibility', () 
     expect(blocking).toEqual([]);
   });
 
-  test('2. fee calculator updates live in integer pesewas using [YOUR RATE]', async ({ page }) => {
+  test('2. fee calculator is hidden by default until SHOW_FEE_CALCULATOR=true and pricing shows [YOUR RATE]', async ({
+    page,
+  }) => {
     await page.goto('/');
-    await expect(page.getByTestId('calc-amount')).toHaveText('₵245.00');
-    await expect(page.getByTestId('calc-fee')).toHaveText('[YOUR RATE]');
-    await expect(page.getByTestId('calc-receive')).toHaveText('₵245.00 − [YOUR RATE]');
-
-    const slider = page.getByLabel(/Payment amount:/);
-    await slider.fill('100000');
-    await expect(page.getByTestId('calc-amount')).toHaveText('₵1,000.00');
-    await expect(page.getByTestId('calc-receive')).toHaveText('₵1,000.00 − [YOUR RATE]');
+    await expect(page.getByTestId('fee-calculator')).not.toBeVisible();
+    await expect(page.getByText('[YOUR RATE]')).toBeVisible();
   });
 
   test('3. prefers-reduced-motion shows the final state immediately without looping', async ({

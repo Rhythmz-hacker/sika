@@ -1,4 +1,5 @@
 export const SIKA_PRICING_CONFIG = {
+  showFeeCalculator: process.env.NEXT_PUBLIC_SHOW_FEE_CALCULATOR === 'true',
   rateLabel: '[YOUR RATE]',
   /** Set to integer basis points (e.g. 150 = 1.50%) when pricing is finalized; null keeps [YOUR RATE] placeholder. */
   feeBps: null as number | null,

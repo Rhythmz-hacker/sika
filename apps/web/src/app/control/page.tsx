@@ -17,6 +17,7 @@ import {
 } from 'recharts';
 import { formatMinor } from '@sika/shared/money';
 import { AdinkraDiamond, KenteStripe, MoneyText, SikaButton, SikaCard } from '@sika/ui';
+import { ControlFinancePanel, ControlTransactionsPanel } from '@/components/control-txns-finance';
 import { bffFetch } from '@/lib/browser-api';
 
 interface ControlHome {
@@ -107,7 +108,7 @@ const PIE_COLORS = ['#E2A72E', '#0072B2', '#B4442B', '#0F3D2E'];
 export default function SikaControlPage() {
   const router = useRouter();
   const [role, setRole] = useState<string>('');
-  const [tab, setTab] = useState<'home' | 'merchants' | 'kyc' | 'developers'>('home');
+  const [tab, setTab] = useState<'home' | 'merchants' | 'kyc' | 'developers' | 'transactions' | 'finance'>('home');
   const [days, setDays] = useState<7 | 30 | 90>(30);
   const [home, setHome] = useState<ControlHome | null>(null);
   const [merchants, setMerchants] = useState<MerchantRow[]>([]);
@@ -279,6 +280,8 @@ export default function SikaControlPage() {
               ['merchants', 'Merchants', merchants.length],
               ['kyc', 'Onboarding & KYC', kycQueue.length],
               ['developers', 'Developers & Partners', devData?.goLiveRequests.length ?? 0],
+              ['transactions', 'Transactions', null],
+              ['finance', 'Finance', null],
             ] as const
           ).map(([id, label, badge]) => (
             <button
@@ -688,6 +691,9 @@ export default function SikaControlPage() {
               </SikaCard>
             </div>
           )}
+
+          {tab === 'transactions' && <ControlTransactionsPanel />}
+          {tab === 'finance' && <ControlFinancePanel />}
         </main>
       </div>
     </div>

@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { formatMinor } from '@sika/shared/money';
 import { AdinkraDiamond, KenteStripe, SikaCard } from '@sika/ui';
-import { computeCalculatorPesewas } from '@/lib/pricing-config';
+import { computeCalculatorPesewas, SIKA_PRICING_CONFIG } from '@/lib/pricing-config';
 
 const MARQUEE_ITEMS = [
   { name: 'MTN MoMo', color: '#E2A72E' },
@@ -443,46 +443,55 @@ export function HomeMotionExperience() {
           </SikaCard>
         </section>
 
-        {/* 7. Pricing & Fee Calculator */}
-        <section id="pricing" data-testid="fee-calculator" className="max-w-4xl mx-auto px-4 sm:px-6 py-10">
+        {/* 7. Pricing & Fee Calculator (gated by SHOW_FEE_CALCULATOR=false by default) */}
+        <section id="pricing" className="max-w-4xl mx-auto px-4 sm:px-6 py-10">
           <SikaCard>
-            <div className="space-y-4">
-              <div>
+            {SIKA_PRICING_CONFIG.showFeeCalculator ? (
+              <div data-testid="fee-calculator" className="space-y-4">
+                <div>
+                  <h2 className="text-2xl font-bold">Simple, transparent pricing</h2>
+                  <p className="text-xs opacity-75">Rate: {calc.rateLabel} · Zero hidden fees.</p>
+                </div>
+                <div>
+                  <label htmlFor="calc-slider" className="block text-xs font-semibold mb-2">
+                    Payment amount: <strong data-testid="calc-amount">{formatMinor(calc.amountMinor)}</strong>
+                  </label>
+                  <input
+                    id="calc-slider"
+                    type="range"
+                    min={100}
+                    max={500000}
+                    step={100}
+                    value={amountMinor}
+                    onChange={(e) => setAmountMinor(Number(e.target.value))}
+                    className="w-full min-h-[44px]"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                  <div className="p-3 rounded-xl border bg-white/70" style={{ borderColor: '#E5DAC6' }}>
+                    <p className="text-xs opacity-70">Sika fee</p>
+                    <p className="font-bold text-lg" data-testid="calc-fee">
+                      {calc.feeMinor !== null ? formatMinor(calc.feeMinor) : calc.rateLabel}
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-xl border bg-white/70" style={{ borderColor: '#E5DAC6' }}>
+                    <p className="text-xs opacity-70">You receive</p>
+                    <p className="font-bold text-lg" data-testid="calc-receive">
+                      {calc.receiveMinor !== null
+                        ? formatMinor(calc.receiveMinor)
+                        : `${formatMinor(calc.amountMinor)} − ${calc.rateLabel}`}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="text-center space-y-2 py-2">
                 <h2 className="text-2xl font-bold">Simple, transparent pricing</h2>
-                <p className="text-xs opacity-75">Rate: {calc.rateLabel} · Zero hidden fees.</p>
+                <p className="text-sm opacity-80">
+                  Flat rate: <strong>{SIKA_PRICING_CONFIG.rateLabel}</strong> per successful payment · Zero monthly fees.
+                </p>
               </div>
-              <div>
-                <label htmlFor="calc-slider" className="block text-xs font-semibold mb-2">
-                  Payment amount: <strong data-testid="calc-amount">{formatMinor(calc.amountMinor)}</strong>
-                </label>
-                <input
-                  id="calc-slider"
-                  type="range"
-                  min={100}
-                  max={500000}
-                  step={100}
-                  value={amountMinor}
-                  onChange={(e) => setAmountMinor(Number(e.target.value))}
-                  className="w-full min-h-[44px]"
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
-                <div className="p-3 rounded-xl border bg-white/70" style={{ borderColor: '#E5DAC6' }}>
-                  <p className="text-xs opacity-70">Sika fee</p>
-                  <p className="font-bold text-lg" data-testid="calc-fee">
-                    {calc.feeMinor !== null ? formatMinor(calc.feeMinor) : calc.rateLabel}
-                  </p>
-                </div>
-                <div className="p-3 rounded-xl border bg-white/70" style={{ borderColor: '#E5DAC6' }}>
-                  <p className="text-xs opacity-70">You receive</p>
-                  <p className="font-bold text-lg" data-testid="calc-receive">
-                    {calc.receiveMinor !== null
-                      ? formatMinor(calc.receiveMinor)
-                      : `${formatMinor(calc.amountMinor)} − ${calc.rateLabel}`}
-                  </p>
-                </div>
-              </div>
-            </div>
+            )}
           </SikaCard>
         </section>
 

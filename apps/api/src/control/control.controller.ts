@@ -12,12 +12,18 @@ import {
 import type { AuthenticatedUser } from '../auth/auth.types.js';
 import { CurrentUser, JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { PlatformRoleGuard, RequirePlatformRoles } from '../ops/platform-role.guard.js';
+import { ControlFinanceService } from './control-finance.service.js';
 import { ControlService } from './control.service.js';
+import { ControlTransactionsService } from './control-transactions.service.js';
 
 @Controller('v1/control')
 @UseGuards(JwtAuthGuard, PlatformRoleGuard)
 export class ControlController {
-  constructor(@Inject(ControlService) private readonly control: ControlService) {}
+  constructor(
+    @Inject(ControlService) private readonly control: ControlService,
+    @Inject(ControlTransactionsService) private readonly txns: ControlTransactionsService,
+    @Inject(ControlFinanceService) private readonly finance: ControlFinanceService,
+  ) {}
 
   @Get('me')
   @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
@@ -140,5 +146,149 @@ export class ControlController {
     },
   ) {
     return this.control.inviteStaff(user.userId, body);
+  }
+
+  // ---- Step 4: Transactions ----
+  @Get('transactions/payments')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  listTxnPayments(
+    @Query('status') status?: string,
+    @Query('rail') rail?: string,
+    @Query('livemode') livemode?: string,
+    @Query('q') q?: string,
+  ) {
+    return this.txns.listPayments({ status, rail, livemode, q });
+  }
+
+  @Get('transactions/payments/:id')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  getTxnPaymentTimeline(@Param('id') id: string) {
+    return this.txns.getPaymentTimeline(id);
+  }
+
+  @Post('transactions/payments/:id/query-provider')
+  @HttpCode(200)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  queryStuckPayment(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason?: string },
+  ) {
+    return this.txns.queryStuckPayment(id, user.userId, body?.reason);
+  }
+
+  @Get('transactions/other')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  listOtherTxns() {
+    return this.txns.listOtherTransactions();
+  }
+
+  // ---- Step 5: Finance (maker-checker & role-gated) ----
+  @Get('finance/settlements')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  listSettlements() {
+    return this.finance.listSettlements();
+  }
+
+  @Post('finance/settlements/:batchId/hold')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  holdSettlement(
+    @Param('batchId') batchId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+  ) {
+    return this.finance.holdOrReleaseSettlement(batchId, user.userId, 'hold', body.reason);
+  }
+
+  @Post('finance/settlements/:batchId/release')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  releaseSettlement(
+    @Param('batchId') batchId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+  ) {
+    return this.finance.holdOrReleaseSettlement(batchId, user.userId, 'release', body.reason);
+  }
+
+  @Get('finance/payouts')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  listFinancePayouts() {
+    return this.finance.listPayouts();
+  }
+
+  @Post('finance/payouts/:payoutId/approve')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  approveFinancePayout(
+    @Param('payoutId') payoutId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+  ) {
+    return this.finance.approvePayout(payoutId, user.userId, body.reason);
+  }
+
+  @Get('finance/pool')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  getPoolStatus() {
+    return this.finance.getPoolStatus();
+  }
+
+  @Post('finance/pool/clear-freeze')
+  @HttpCode(200)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  clearPoolFreeze(@CurrentUser() user: AuthenticatedUser, @Body() body: { reason: string }) {
+    return this.finance.clearPoolFreeze(user.userId, body.reason);
+  }
+
+  @Get('finance/reconciliation')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  getRecon() {
+    return this.finance.getReconciliation();
+  }
+
+  @Post('finance/reconciliation/items/:itemId/resolve')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  resolveReconItem(
+    @Param('itemId') itemId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { resolution: 'ignored' | 'adjusted' | 'escalated'; note: string },
+  ) {
+    return this.finance.resolveReconciliationItem(itemId, user.userId, body.resolution, body.note);
+  }
+
+  @Get('finance/ledger')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  getLedgerExplorer() {
+    return this.finance.getLedgerExplorer();
+  }
+
+  @Post('finance/ledger/adjustments')
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  requestLedgerAdjustment(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body()
+    body: {
+      debitAccountId: string;
+      creditAccountId: string;
+      amountMinor: number;
+      currency?: string;
+      reason: string;
+    },
+  ) {
+    return this.finance.requestLedgerAdjustment(user.userId, body);
+  }
+
+  @Post('finance/ledger/adjustments/:id/decide')
+  @HttpCode(200)
+  @RequirePlatformRoles('finance', 'ops_admin', 'super_admin')
+  decideLedgerAdjustment(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { decision: 'approved' | 'rejected'; reason: string },
+  ) {
+    return this.finance.decideLedgerAdjustment(id, user.userId, body);
   }
 }
