@@ -70,6 +70,7 @@ async function handleProxy(
     apiRes.status === 204
       ? new NextResponse(null, { status: 204 })
       : NextResponse.json(json, { status: apiRes.status });
+  res.headers.set('Cache-Control', 'no-store, private');
   if (rotatedTokens) {
     setSessionCookies(res, rotatedTokens);
   }

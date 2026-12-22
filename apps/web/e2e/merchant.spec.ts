@@ -270,19 +270,35 @@ test.describe('Sika Merchant Web E2E', () => {
     await expectNoSeriousA11yIssues(page);
   });
 
-  test('5. sign out from header menu clears session and redirects to sign-in', async ({
+  test('5. sign out from header menu clears session, blocks back button, and redirects to sign-in', async ({
     page,
     request,
   }) => {
     const tag = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
     const creds = await createMerchantViaApi(request, tag);
+    await page.goto('/');
     await signInInBrowser(page, request, creds);
 
+    // Back button after sign-in must NOT go back to /login (history was replaced)
+    await page.goBack();
+    await expect(page).not.toHaveURL(/\/login/);
+    await page.goForward();
+    await expect(page).toHaveURL(/\/dashboard$/);
+
+    // Sign out -> replace history to /login?reason=signed_out
     await page.getByRole('button', { name: 'Sign out' }).click();
     await expect(page).toHaveURL(/\/login/);
+    await expect(page.getByText('You have been signed out.')).toBeVisible();
 
-    await page.goto('/dashboard');
-    await expect(page).toHaveURL(/\/login/);
+    // Back button after sign-out must NOT show dashboard content (not even briefly)
+    await page.goBack();
+    await expect(page.getByTestId('test-mode-banner')).toHaveCount(0);
+
+    // Direct navigation to /dashboard without session must redirect server-side to /login
+    const rawRes = await page.request.get('/dashboard', { maxRedirects: 0 });
+    expect(rawRes.status()).toBe(307);
+    expect(rawRes.headers()['location']).toContain('/login');
+    expect(rawRes.headers()['cache-control']).toContain('no-store');
   });
 
   test('6. Settings > Security lists active sessions and signs out another device', async ({

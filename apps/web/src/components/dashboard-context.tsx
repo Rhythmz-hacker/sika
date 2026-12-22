@@ -34,7 +34,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     try {
       const res = await bffFetch<OrgItem[]>('/api/proxy/organizations');
       if (res.status === 401) {
-        router.push('/login?reason=session_ended');
+        router.replace('/login?reason=session_ended');
         return;
       }
       if (res.ok && Array.isArray(res.data)) {
@@ -47,14 +47,24 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void reloadOrgs();
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        window.location.reload();
+      }
+    };
+    window.addEventListener('pageshow', onPageShow);
+
     // Silently refresh access token every 12 minutes (before 15m expiry) while user is active
     const timer = setInterval(async () => {
       const res = await bffFetch('/api/auth/refresh', { method: 'POST' });
       if (res.status === 401) {
-        router.push('/login?reason=session_ended');
+        router.replace('/login?reason=session_ended');
       }
     }, 12 * 60 * 1000);
-    return () => clearInterval(timer);
+    return () => {
+      window.removeEventListener('pageshow', onPageShow);
+      clearInterval(timer);
+    };
   }, []);
 
   const org = orgs[0] ?? null;

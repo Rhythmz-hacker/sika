@@ -3,29 +3,56 @@ import { NextResponse, type NextRequest } from 'next/server';
 const ACCESS_COOKIE = 'sika_access';
 const REFRESH_COOKIE = 'sika_refresh';
 
+const PROTECTED_PREFIXES = ['/dashboard', '/console', '/control', '/ops'];
+const AUTH_PAGES = ['/login', '/signup', '/otp'];
+
 export function middleware(req: NextRequest) {
   const { pathname, searchParams } = req.nextUrl;
   const hasSessionCookie =
     Boolean(req.cookies.get(ACCESS_COOKIE)?.value) ||
     Boolean(req.cookies.get(REFRESH_COOKIE)?.value);
 
-  // If already signed in and navigating to /login or /signup (without a forced ?reason=),
-  // redirect straight to /dashboard.
-  if ((pathname === '/login' || pathname === '/signup') && !searchParams.get('reason')) {
-    if (hasSessionCookie) {
-      const url = req.nextUrl.clone();
-      url.pathname = '/dashboard';
-      url.search = '';
-      return NextResponse.redirect(url);
-    }
+  const isProtected = PROTECTED_PREFIXES.some(
+    (p) => pathname === p || pathname.startsWith(`${p}/`),
+  );
+  if (isProtected && !hasSessionCookie) {
+    const url = req.nextUrl.clone();
+    url.pathname = '/login';
+    url.search = '?reason=session_ended';
+    const redir = NextResponse.redirect(url);
+    redir.headers.set('Cache-Control', 'no-store, private');
+    return redir;
   }
 
-  // Prevent bfcache from serving stale /login or protected pages when using Back button
+  const isAuthPage = AUTH_PAGES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+  if (isAuthPage && !searchParams.get('reason') && hasSessionCookie) {
+    const url = req.nextUrl.clone();
+    url.pathname = '/dashboard';
+    url.search = '';
+    const redir = NextResponse.redirect(url);
+    redir.headers.set('Cache-Control', 'no-store, private');
+    return redir;
+  }
+
   const res = NextResponse.next();
-  res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.headers.set('Cache-Control', 'no-store, private');
   return res;
 }
 
 export const config = {
-  matcher: ['/login', '/signup', '/dashboard/:path*', '/ops/:path*'],
+  matcher: [
+    '/login',
+    '/signup',
+    '/otp',
+    '/dashboard',
+    '/dashboard/:path*',
+    '/console',
+    '/console/:path*',
+    '/control',
+    '/control/:path*',
+    '/ops',
+    '/ops/:path*',
+    '/api/proxy/:path*',
+    '/api/auth/:path*',
+  ],
 };

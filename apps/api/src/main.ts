@@ -9,6 +9,10 @@ async function bootstrap() {
   const http = app.getHttpAdapter().getInstance();
   http.disable('x-powered-by');
   http.set('trust proxy', 1);
+  http.use((_req: unknown, res: { setHeader: (k: string, v: string) => void }, next: () => void) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+    next();
+  });
   app.enableShutdownHooks();
   await app.listen(config.port);
   console.log(`Sika API listening on port ${config.port}`);

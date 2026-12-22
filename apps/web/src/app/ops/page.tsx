@@ -106,6 +106,13 @@ export default function OpsConsolePage() {
 
   useEffect(() => {
     void loadAll();
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        window.location.reload();
+      }
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
   }, []);
 
   async function toggleRule(rule: RoutingRule) {
@@ -176,7 +183,7 @@ export default function OpsConsolePage() {
             type="button"
             onClick={async () => {
               await bffFetch('/api/auth/logout', { method: 'POST' });
-              window.location.href = '/login?reason=signed_out';
+              window.location.replace('/login?reason=signed_out');
             }}
             className="min-h-[44px] px-4 rounded-xl text-sm font-semibold border cursor-pointer"
             style={{ borderColor: '#CBBCA2' }}

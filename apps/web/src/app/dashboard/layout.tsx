@@ -25,7 +25,7 @@ function DashboardShell({ children }: { children: ReactNode }) {
 
   async function handleLogout() {
     await bffFetch('/api/auth/logout', { method: 'POST' });
-    router.push('/login');
+    router.replace('/login?reason=signed_out');
   }
 
   return (
