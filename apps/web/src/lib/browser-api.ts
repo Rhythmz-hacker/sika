@@ -39,6 +39,15 @@ export async function bffFetch<T = unknown>(
     credentials: 'same-origin',
   });
 
+  if (
+    res.status === 401 &&
+    url.startsWith('/api/proxy/') &&
+    typeof window !== 'undefined' &&
+    !window.location.pathname.startsWith('/login')
+  ) {
+    window.location.replace('/login?reason=session_ended');
+  }
+
   const text = await res.text();
   let data: unknown = null;
   try {

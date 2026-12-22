@@ -1,3 +1,4 @@
+import { jwtVerify } from 'jose';
 import { NextResponse, type NextRequest } from 'next/server';
 
 const ACCESS_COOKIE = 'sika_access';
@@ -6,26 +7,82 @@ const REFRESH_COOKIE = 'sika_refresh';
 const PROTECTED_PREFIXES = ['/dashboard', '/console', '/control', '/ops'];
 const AUTH_PAGES = ['/login', '/signup', '/otp'];
 
-export function middleware(req: NextRequest) {
+function getJwtSecret(): Uint8Array {
+  const raw =
+    process.env.JWT_ACCESS_SECRET ?? 'sika-dev-jwt-access-secret-change-in-production';
+  return new TextEncoder().encode(raw);
+}
+
+async function verifyJwt(token: string | undefined): Promise<boolean> {
+  if (!token) return false;
+  try {
+    await jwtVerify(token, getJwtSecret());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function middleware(req: NextRequest) {
   const { pathname, searchParams } = req.nextUrl;
-  const hasSessionCookie =
-    Boolean(req.cookies.get(ACCESS_COOKIE)?.value) ||
-    Boolean(req.cookies.get(REFRESH_COOKIE)?.value);
+  const accessToken = req.cookies.get(ACCESS_COOKIE)?.value;
+  const refreshToken = req.cookies.get(REFRESH_COOKIE)?.value;
 
   const isProtected = PROTECTED_PREFIXES.some(
     (p) => pathname === p || pathname.startsWith(`${p}/`),
   );
-  if (isProtected && !hasSessionCookie) {
+  const isAuthPage = AUTH_PAGES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+
+  let isValidAccess = await verifyJwt(accessToken);
+
+  if (isProtected && !isValidAccess) {
+    // If access token is missing/expired but refresh token exists, attempt server-side refresh
+    if (refreshToken) {
+      const apiBase =
+        process.env.API_URL ?? process.env.NEXT_PUBLIC_API_URL ?? 'http://127.0.0.1:4000';
+      try {
+        const refRes = await fetch(`${apiBase}/v1/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken }),
+        });
+        if (refRes.ok) {
+          const rotated = (await refRes.json()) as { accessToken: string; refreshToken: string };
+          const res = NextResponse.next();
+          res.headers.set('Cache-Control', 'no-store, private');
+          const isProd = process.env.NODE_ENV === 'production';
+          res.cookies.set(ACCESS_COOKIE, rotated.accessToken, {
+            httpOnly: true,
+            secure: isProd,
+            sameSite: 'strict',
+            path: '/',
+            maxAge: 15 * 60,
+          });
+          res.cookies.set(REFRESH_COOKIE, rotated.refreshToken, {
+            httpOnly: true,
+            secure: isProd,
+            sameSite: 'strict',
+            path: '/',
+            maxAge: 30 * 24 * 60 * 60,
+          });
+          return res;
+        }
+      } catch {
+        // fall through to redirect
+      }
+    }
+
     const url = req.nextUrl.clone();
     url.pathname = '/login';
     url.search = '?reason=session_ended';
     const redir = NextResponse.redirect(url);
     redir.headers.set('Cache-Control', 'no-store, private');
+    redir.cookies.delete(ACCESS_COOKIE);
+    redir.cookies.delete(REFRESH_COOKIE);
     return redir;
   }
 
-  const isAuthPage = AUTH_PAGES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
-  if (isAuthPage && !searchParams.get('reason') && hasSessionCookie) {
+  if (isAuthPage && !searchParams.get('reason') && isValidAccess) {
     const url = req.nextUrl.clone();
     url.pathname = '/dashboard';
     url.search = '';

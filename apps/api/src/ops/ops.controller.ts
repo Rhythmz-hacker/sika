@@ -413,4 +413,19 @@ export class OpsController {
       req.headers['user-agent'],
     );
   }
+
+  @Get('staging-otps')
+  @RequirePlatformRoles('super_admin')
+  getStagingOtp(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Query('destination') destination: string,
+    @Req() req: Request,
+  ) {
+    return this.ops.getStagingOtpCode(
+      actor.userId,
+      destination,
+      req.ip,
+      req.headers['user-agent'],
+    );
+  }
 }

@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
@@ -8,7 +9,8 @@ import {
 import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import { LedgerService, withTransaction } from '@sika/ledger';
-import { toMinorUnits, type CurrencyCode } from '@sika/shared';
+import { normalizeGhanaPhone, toMinorUnits, type CurrencyCode } from '@sika/shared';
+import { OtpDispatcher } from '../auth/otp.dispatcher.js';
 import { PG_POOL } from '../database/database.module.js';
 
 @Injectable()
@@ -16,6 +18,7 @@ export class OpsService {
   constructor(
     @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(LedgerService) private readonly ledger: LedgerService,
+    @Inject(OtpDispatcher) private readonly otpDispatcher: OtpDispatcher,
   ) {}
 
   private async logAudit(
@@ -1194,5 +1197,36 @@ export class OpsService {
       });
       return { suspended: true, userId };
     });
+  }
+
+  async getStagingOtpCode(
+    actorId: string,
+    destination: string,
+    ip?: string | null,
+    userAgent?: string | null,
+  ) {
+    if (process.env.STAGING_OTP_VIEWER_ENABLED !== 'true' || process.env.SMS_PROVIDER_API_KEY) {
+      throw new ForbiddenException(
+        'Staging OTP viewer is disabled or a live SMS provider is configured',
+      );
+    }
+    const norm = destination.includes('@')
+      ? destination.trim().toLowerCase()
+      : normalizeGhanaPhone(destination);
+    const code = this.otpDispatcher.getLastCode(norm) ?? null;
+
+    await withTransaction(this.pool, async (client) => {
+      await this.logAudit(client, {
+        actorId,
+        action: 'staging_otp.viewed',
+        entityType: 'otp_challenge',
+        entityId: null,
+        after: { destination: norm, found: Boolean(code) },
+        ip,
+        userAgent,
+      });
+    });
+
+    return { destination: norm, code };
   }
 }

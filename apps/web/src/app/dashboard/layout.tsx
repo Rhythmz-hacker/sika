@@ -28,6 +28,10 @@ function DashboardShell({ children }: { children: ReactNode }) {
     router.replace('/login?reason=signed_out');
   }
 
+  if (loading || !org) {
+    return <div className="min-h-screen" style={{ backgroundColor: '#F3EBDD' }} />;
+  }
+
   return (
     <div className="min-h-screen flex flex-col">
       <KenteStripe />

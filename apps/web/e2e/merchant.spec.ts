@@ -322,4 +322,42 @@ test.describe('Sika Merchant Web E2E', () => {
     await signOutOtherBtns.first().click();
     await expect(page.getByText('Device signed out and un-trusted.')).toBeVisible();
   });
+
+  test('7. two browsers: signing out browser 1 from browser 2 Security redirects browser 1 to /login without showing dashboard content', async ({
+    browser,
+    request,
+  }) => {
+    const tag = `${Date.now()}${Math.floor(100 + Math.random() * 900)}`;
+    const creds = await createMerchantViaApi(request, tag);
+
+    const ctx1 = await browser.newContext();
+    const ctx2 = await browser.newContext();
+    const page1 = await ctx1.newPage();
+    const page2 = await ctx2.newPage();
+
+    try {
+      await signInInBrowser(page1, request, creds);
+      await expect(page1.getByTestId('test-mode-banner')).toBeVisible();
+
+      await signInInBrowser(page2, request, creds);
+      await page2.goto('/dashboard/settings/security');
+      await expect(page2.getByRole('heading', { name: 'Active sessions' })).toBeVisible();
+
+      const signOutOther = page2
+        .locator('[data-testid^="session-row-"]')
+        .getByRole('button', { name: 'Sign out' });
+      await expect(signOutOther.first()).toBeVisible();
+      await signOutOther.first().click();
+      await expect(page2.getByText('Device signed out and un-trusted.')).toBeVisible();
+
+      // Browser 1 navigates to another dashboard route -> must land on /login without showing dashboard content
+      await page1.goto('/dashboard/payments');
+      await expect(page1).toHaveURL(/\/login\?reason=session_ended/);
+      await expect(page1.getByText('Your session ended. Please sign in again.')).toBeVisible();
+      await expect(page1.getByTestId('test-mode-banner')).toHaveCount(0);
+    } finally {
+      await ctx1.close();
+      await ctx2.close();
+    }
+  });
 });
