@@ -114,8 +114,9 @@ export async function middleware(req: NextRequest) {
   }
 
   if (isAuthPage && !searchParams.get('reason') && isValidAccess) {
+    const isStaff = Boolean(jwtStatus.platformRole && jwtStatus.platformRole !== 'none');
     const url = req.nextUrl.clone();
-    url.pathname = '/dashboard';
+    url.pathname = isStaff ? '/control' : '/dashboard';
     url.search = '';
     const redir = NextResponse.redirect(url);
     redir.headers.set('Cache-Control', 'no-store, private');
