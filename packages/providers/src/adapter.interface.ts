@@ -38,6 +38,32 @@ export interface InitiateRefundResult {
   providerMessage: string;
 }
 
+export interface InitiateDisbursementInput {
+  transferReference: string;
+  amountMinor: bigint;
+  currency: CurrencyCode;
+  rail: RailCode;
+  recipientPhoneE164: string;
+  description?: string | null;
+}
+
+export interface InitiateDisbursementResult {
+  providerReference: string;
+  status: 'pending' | 'succeeded' | 'failed';
+  providerStatusCode: string;
+  providerMessage: string;
+  latencyMs: number;
+  costMinor: bigint;
+}
+
+export interface QueryTransactionResult {
+  providerReference: string;
+  status: 'pending' | 'succeeded' | 'failed' | 'unknown';
+  amountMinor?: bigint;
+  currency?: string;
+  providerMessage?: string;
+}
+
 export interface ParsedCallback {
   providerReference: string;
   status: 'succeeded' | 'failed';
@@ -53,6 +79,10 @@ export interface PaymentProviderAdapter {
   resolveAccountName(rail: RailCode, accountIdentifier: string): Promise<AccountNameResolution>;
 
   initiateCollection(input: InitiateCollectionInput): Promise<InitiateCollectionResult>;
+
+  initiateDisbursement(input: InitiateDisbursementInput): Promise<InitiateDisbursementResult>;
+
+  queryTransaction(providerReference: string): Promise<QueryTransactionResult>;
 
   initiateRefund(input: InitiateRefundInput): Promise<InitiateRefundResult>;
 

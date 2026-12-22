@@ -4,14 +4,18 @@ import type {
   AccountNameResolution,
   InitiateCollectionInput,
   InitiateCollectionResult,
+  InitiateDisbursementInput,
+  InitiateDisbursementResult,
   InitiateRefundInput,
   InitiateRefundResult,
   ParsedCallback,
   PaymentProviderAdapter,
+  QueryTransactionResult,
 } from './adapter.interface.js';
 
 export const SANDBOX_DECLINE_SUFFIX = '0000';
 export const SANDBOX_INSUFFICIENT_FUNDS_SUFFIX = '1111';
+export const SANDBOX_ASYNC_PENDING_SUFFIX = '7777';
 export const SANDBOX_TIMEOUT_SUFFIX = '9999';
 
 export interface SandboxTestNumber {
@@ -89,6 +93,11 @@ const SANDBOX_NAMES = [
 
 export class SandboxAggregatorAdapter implements PaymentProviderAdapter {
   readonly code = 'sandbox_aggregator';
+  private static readonly mockQueryResults = new Map<string, QueryTransactionResult[]>();
+
+  static queueQueryResults(providerReference: string, results: QueryTransactionResult[]): void {
+    SandboxAggregatorAdapter.mockQueryResults.set(providerReference, [...results]);
+  }
 
   async resolveAccountName(
     rail: RailCode,
@@ -138,6 +147,70 @@ export class SandboxAggregatorAdapter implements PaymentProviderAdapter {
       providerMessage: 'USSD prompt sent to customer phone',
       latencyMs: Math.max(1, Date.now() - start),
       costMinor: (input.amountMinor * 100n + 5000n) / 10000n,
+    };
+  }
+
+  async initiateDisbursement(input: InitiateDisbursementInput): Promise<InitiateDisbursementResult> {
+    const start = Date.now();
+    const providerReference = `SBX-DISB-${randomBytes(6).toString('hex').toUpperCase()}`;
+    const phone = input.recipientPhoneE164 ?? '';
+
+    if (phone.endsWith(SANDBOX_DECLINE_SUFFIX)) {
+      return {
+        providerReference,
+        status: 'failed',
+        providerStatusCode: 'DISBURSEMENT_DECLINED',
+        providerMessage: 'Disbursement declined by recipient wallet',
+        latencyMs: Math.max(1, Date.now() - start),
+        costMinor: 0n,
+      };
+    }
+
+    if (phone.endsWith(SANDBOX_INSUFFICIENT_FUNDS_SUFFIX)) {
+      return {
+        providerReference,
+        status: 'failed',
+        providerStatusCode: 'AGGREGATOR_PREFUND_LOW',
+        providerMessage: 'Aggregator float insufficient for disbursement',
+        latencyMs: Math.max(1, Date.now() - start),
+        costMinor: 0n,
+      };
+    }
+
+    if (phone.endsWith(SANDBOX_TIMEOUT_SUFFIX) || phone.endsWith(SANDBOX_ASYNC_PENDING_SUFFIX)) {
+      return {
+        providerReference,
+        status: 'pending',
+        providerStatusCode: 'PENDING_SETTLEMENT',
+        providerMessage: 'Disbursement accepted, awaiting final provider confirmation',
+        latencyMs: Math.max(1, Date.now() - start),
+        costMinor: (input.amountMinor * 100n + 5000n) / 10000n,
+      };
+    }
+
+    return {
+      providerReference,
+      status: 'succeeded',
+      providerStatusCode: 'DISBURSED',
+      providerMessage: 'Disbursement settled to recipient wallet',
+      latencyMs: Math.max(1, Date.now() - start),
+      costMinor: (input.amountMinor * 100n + 5000n) / 10000n,
+    };
+  }
+
+  async queryTransaction(providerReference: string): Promise<QueryTransactionResult> {
+    const queued = SandboxAggregatorAdapter.mockQueryResults.get(providerReference);
+    if (queued && queued.length > 0) {
+      const next = queued.shift()!;
+      if (queued.length === 0) {
+        SandboxAggregatorAdapter.mockQueryResults.delete(providerReference);
+      }
+      return next;
+    }
+    return {
+      providerReference,
+      status: 'unknown',
+      providerMessage: 'Provider status unknown or timed out',
     };
   }
 

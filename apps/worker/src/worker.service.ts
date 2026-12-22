@@ -21,6 +21,11 @@ export const DAILY_POOL_CHECK_SCHEDULE = {
   tz: 'Africa/Accra',
 } as const;
 
+export const DAILY_SUSU_DUE_SCHEDULE = {
+  pattern: '0 7 * * *',
+  tz: 'Africa/Accra',
+} as const;
+
 export type WebhookTransport = (
   target: ValidatedWebhookTarget,
   body: string,
@@ -608,6 +613,154 @@ export class WorkerService {
         snapshotId: snap.id as string,
         differenceMinor: diff.toString(),
       };
+    });
+  }
+
+  /**
+   * 7. Daily Susu due-date reminders + post-grace partial payout & owed tracking (Africa/Accra).
+   */
+  async processSusuDueCycles(options?: { asOfDate?: string; graceDays?: number }) {
+    const graceDays = options?.graceDays ?? Number(process.env.SUSU_GRACE_DAYS ?? 2);
+    const asOfDateSql = options?.asOfDate ? `$1::date` : `(now() AT TIME ZONE 'Africa/Accra')::date`;
+    const baseParams: unknown[] = options?.asOfDate ? [options.asOfDate] : [];
+
+    return withTransaction(this.appPool, async (client) => {
+      const dueCycles = await client.query(
+        `SELECT sc.*, sg.name AS group_name, sg.contribution_minor, sg.pot_ledger_account_id,
+                la.livemode
+         FROM sika.susu_cycles sc
+         JOIN sika.susu_groups sg ON sg.id = sc.group_id
+         JOIN sika.ledger_accounts la ON la.id = sg.pot_ledger_account_id
+         WHERE sc.paid_out_at IS NULL
+           AND sc.due_date <= ${asOfDateSql}
+           AND sg.status = 'active'
+         ORDER BY sc.due_date ASC
+         FOR UPDATE OF sc`,
+        baseParams,
+      );
+
+      let remindersSent = 0;
+      let cyclesPaidOut = 0;
+      let owedRecorded = 0;
+
+      for (const cycle of dueCycles.rows) {
+        const membersRes = await client.query(
+          `SELECT sm.user_id, sm.wallet_id, sm.payout_position, u.phone_e164
+           FROM sika.susu_members sm
+           JOIN sika.users u ON u.id = sm.user_id
+           WHERE sm.group_id = $1 AND sm.left_at IS NULL
+           ORDER BY sm.payout_position ASC`,
+          [cycle.group_id],
+        );
+
+        const paidRes = await client.query(
+          `SELECT user_id, amount_minor FROM sika.susu_contributions
+           WHERE cycle_id = $1 AND paid_at IS NOT NULL`,
+          [cycle.id],
+        );
+        const paidSet = new Set(paidRes.rows.map((r) => r.user_id as string));
+        const unpaidMembers = membersRes.rows.filter((m) => !paidSet.has(m.user_id as string));
+
+        for (const unpaid of unpaidMembers) {
+          const alreadyReminded = await client.query(
+            `SELECT 1 FROM sika.notifications
+             WHERE user_id = $1 AND template = 'susu_reminder'
+               AND variables->>'cycleId' = $2
+             LIMIT 1`,
+            [unpaid.user_id, cycle.id],
+          );
+          if (alreadyReminded.rowCount === 0) {
+            await client.query(
+              `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+               VALUES ($1, 'sms', $2, 'susu_reminder', $3::jsonb)`,
+              [
+                unpaid.user_id,
+                unpaid.phone_e164,
+                JSON.stringify({
+                  groupId: cycle.group_id,
+                  groupName: cycle.group_name,
+                  cycleId: cycle.id,
+                  cycleNumber: cycle.cycle_number,
+                  amountMinor: String(cycle.contribution_minor),
+                }),
+              ],
+            );
+            remindersSent++;
+          }
+        }
+
+        const graceCheck = await client.query(
+          `SELECT (${asOfDateSql} >= ($${baseParams.length + 1}::date + $${baseParams.length + 2}::int)) AS past_grace`,
+          [...baseParams, cycle.due_date, graceDays],
+        );
+        if (!graceCheck.rows[0]?.past_grace) continue;
+
+        for (const unpaid of unpaidMembers) {
+          const ins = await client.query(
+            `INSERT INTO sika.susu_contributions (cycle_id, user_id, amount_minor, paid_at)
+             VALUES ($1, $2, $3, NULL)
+             ON CONFLICT (cycle_id, user_id) DO NOTHING`,
+            [cycle.id, unpaid.user_id, String(cycle.contribution_minor)],
+          );
+          if (ins.rowCount && ins.rowCount > 0) owedRecorded++;
+        }
+
+        const collectedMinor = paidRes.rows.reduce(
+          (sum, r) => sum + toMinorUnits(r.amount_minor as string),
+          0n,
+        );
+        if (collectedMinor > 0n) {
+          const recipientWallet = await this.ledger.ensureAccount(client, {
+            ownerType: 'wallet',
+            ownerId: cycle.recipient_user_id as string,
+            purpose: 'available',
+            currency: 'GHS',
+            livemode: Boolean(cycle.livemode),
+            normalBalance: 'credit',
+            allowNegative: false,
+            name: `Wallet ${cycle.recipient_user_id as string} (${Boolean(cycle.livemode) ? 'live' : 'test'} GHS)`,
+          });
+          await this.ledger.postJournal(client, {
+            type: 'susu_payout',
+            description: `Susu payout ${cycle.group_name as string} cycle ${cycle.cycle_number as number} (after grace)`,
+            currency: 'GHS',
+            livemode: Boolean(cycle.livemode),
+            sourceType: 'susu_cycle',
+            sourceId: cycle.id as string,
+            idempotencyKey: `susu_cycle:${cycle.id as string}:payout`,
+            lines: [
+              {
+                accountId: cycle.pot_ledger_account_id as string,
+                direction: 'debit',
+                amountMinor: collectedMinor,
+              },
+              {
+                accountId: recipientWallet.id,
+                direction: 'credit',
+                amountMinor: collectedMinor,
+              },
+            ],
+          });
+        }
+
+        await client.query(`UPDATE sika.susu_cycles SET paid_out_at = now() WHERE id = $1`, [
+          cycle.id,
+        ]);
+
+        const nextCycleNum = (cycle.cycle_number as number) + 1;
+        const nextMember = membersRes.rows[(nextCycleNum - 1) % membersRes.rows.length];
+        if (nextMember) {
+          await client.query(
+            `INSERT INTO sika.susu_cycles (group_id, cycle_number, due_date, recipient_user_id)
+             VALUES ($1, $2, ($3::date + 7), $4)
+             ON CONFLICT (group_id, cycle_number) DO NOTHING`,
+            [cycle.group_id, nextCycleNum, cycle.due_date, nextMember.user_id],
+          );
+        }
+        cyclesPaidOut++;
+      }
+
+      return { remindersSent, cyclesPaidOut, owedRecorded, graceDays };
     });
   }
 }

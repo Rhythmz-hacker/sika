@@ -359,37 +359,12 @@ export class WalletService {
         return failed.rows[0]!;
       }
 
-      const done = await client.query(
-        `UPDATE sika.transfers SET status = 'succeeded', completed_at = now() WHERE id = $1 RETURNING *`,
+      // Top-up stays 'pending' until a confirmed, amount-matched callback arrives from the provider.
+      const pendingRes = await client.query(
+        `SELECT * FROM sika.transfers WHERE id = $1`,
         [transfer.id],
       );
-
-      const clearingAcct = await this.ledger.ensureAccount(client, {
-        ownerType: 'provider',
-        ownerId: null,
-        purpose: 'provider_clearing',
-        currency: 'GHS',
-        livemode,
-        normalBalance: 'debit',
-        allowNegative: true,
-        name: `Provider clearing (${livemode ? 'live' : 'test'} GHS)`,
-      });
-
-      await this.ledger.postJournal(client, {
-        type: 'wallet_topup',
-        description: `Wallet top-up ${ref}`,
-        currency: 'GHS',
-        livemode,
-        sourceType: 'transfer',
-        sourceId: transfer.id as string,
-        idempotencyKey: `transfer:${transfer.id as string}:topup`,
-        lines: [
-          { accountId: clearingAcct.id, direction: 'debit', amountMinor },
-          { accountId: wallet.ledger_account_id as string, direction: 'credit', amountMinor },
-        ],
-      });
-
-      return done.rows[0]!;
+      return pendingRes.rows[0]!;
     });
   }
 
@@ -483,8 +458,8 @@ export class WalletService {
         return done.rows[0]!;
       }
 
-      // External MoMo send via SandboxAggregatorAdapter:
-      // 1. Debit wallet immediately while transfer is pending
+      // External MoMo send via SandboxAggregatorAdapter (disbursement, NOT collection):
+      // 1. On send: wallet/available -> wallet/payout_clearing while pending
       const tRes = await client.query(
         `INSERT INTO sika.transfers
            (reference, kind, from_wallet_id, external_rail, external_account_e164, recipient_name_resolved, amount_minor, currency, note, initiated_by, idempotency_key)
@@ -505,38 +480,39 @@ export class WalletService {
       const transfer = tRes.rows[0]!;
       await client.query(`UPDATE sika.transfers SET status = 'pending' WHERE id = $1`, [transfer.id]);
 
-      const clearingAcct = await this.ledger.ensureAccount(client, {
-        ownerType: 'provider',
-        ownerId: null,
-        purpose: 'provider_clearing',
+      const walletClearingAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'wallet',
+        ownerId: userId,
+        purpose: 'payout_clearing',
         currency: 'GHS',
         livemode,
-        normalBalance: 'debit',
-        allowNegative: true,
-        name: `Provider clearing (${livemode ? 'live' : 'test'} GHS)`,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: `Wallet ${userId} (${livemode ? 'live' : 'test'} payout_clearing)`,
       });
 
       const origTx = await this.ledger.postJournal(client, {
         type: 'payout',
-        description: `External MoMo send ${ref}`,
+        description: `External MoMo send ${ref} (to payout_clearing)`,
         currency: 'GHS',
         livemode,
         sourceType: 'transfer',
         sourceId: transfer.id as string,
-        idempotencyKey: `transfer:${transfer.id as string}:ext`,
+        idempotencyKey: `transfer:${transfer.id as string}:send`,
         lines: [
           { accountId: senderWallet.ledger_account_id as string, direction: 'debit', amountMinor },
-          { accountId: clearingAcct.id, direction: 'credit', amountMinor },
+          { accountId: walletClearingAcct.id, direction: 'credit', amountMinor },
         ],
       });
 
-      // 2. Call provider; if it fails after debiting, post reversing journal, mark failed, notify user
-      const extRes = await this.adapter.initiateCollection({
-        paymentReference: ref,
+      // 2. Call initiateDisbursement on provider
+      const extRes = await this.adapter.initiateDisbursement({
+        transferReference: ref,
         amountMinor,
         currency: 'GHS',
         rail: recipient.rail as RailCode,
-        payerPhoneE164: recipient.phoneE164 as string,
+        recipientPhoneE164: recipient.phoneE164 as string,
+        description: input.note ?? `External MoMo send ${ref}`,
       });
 
       await client.query(
@@ -555,7 +531,7 @@ export class WalletService {
           idempotencyKey: `transfer:${transfer.id as string}:reversal`,
           reversesId: origTx.id,
           lines: [
-            { accountId: clearingAcct.id, direction: 'debit', amountMinor },
+            { accountId: walletClearingAcct.id, direction: 'debit', amountMinor },
             { accountId: senderWallet.ledger_account_id as string, direction: 'credit', amountMinor },
           ],
         });
@@ -582,6 +558,39 @@ export class WalletService {
         );
         return failed.rows[0]!;
       }
+
+      if (extRes.status === 'pending') {
+        const pendingRow = await client.query(`SELECT * FROM sika.transfers WHERE id = $1`, [
+          transfer.id,
+        ]);
+        return pendingRow.rows[0]!;
+      }
+
+      // 3. Confirmed: payout_clearing -> pool
+      const poolAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'platform',
+        ownerId: null,
+        purpose: 'pool',
+        currency: 'GHS',
+        livemode,
+        normalBalance: 'debit',
+        allowNegative: true,
+        name: `Platform pool (${livemode ? 'live' : 'test'} GHS)`,
+      });
+
+      await this.ledger.postJournal(client, {
+        type: 'payout',
+        description: `External MoMo confirmed ${ref} (payout_clearing -> pool)`,
+        currency: 'GHS',
+        livemode,
+        sourceType: 'transfer',
+        sourceId: transfer.id as string,
+        idempotencyKey: `transfer:${transfer.id as string}:confirmed`,
+        lines: [
+          { accountId: walletClearingAcct.id, direction: 'debit', amountMinor },
+          { accountId: poolAcct.id, direction: 'credit', amountMinor },
+        ],
+      });
 
       const done = await client.query(
         `UPDATE sika.transfers SET status = 'succeeded', completed_at = now() WHERE id = $1 RETURNING *`,
@@ -661,37 +670,38 @@ export class WalletService {
       const transfer = tRes.rows[0]!;
       await client.query(`UPDATE sika.transfers SET status = 'pending' WHERE id = $1`, [transfer.id]);
 
-      const poolAcct = await this.ledger.ensureAccount(client, {
-        ownerType: 'platform',
-        ownerId: null,
-        purpose: 'pool',
+      const walletClearingAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'wallet',
+        ownerId: userId,
+        purpose: 'payout_clearing',
         currency: 'GHS',
         livemode,
-        normalBalance: 'debit',
-        allowNegative: true,
-        name: `Platform pool (${livemode ? 'live' : 'test'} GHS)`,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: `Wallet ${userId} (${livemode ? 'live' : 'test'} payout_clearing)`,
       });
 
       const origTx = await this.ledger.postJournal(client, {
         type: 'wallet_withdrawal',
-        description: `Wallet withdrawal ${ref}`,
+        description: `Wallet withdrawal ${ref} (to payout_clearing)`,
         currency: 'GHS',
         livemode,
         sourceType: 'transfer',
         sourceId: transfer.id as string,
-        idempotencyKey: `transfer:${transfer.id as string}:withdraw`,
+        idempotencyKey: `transfer:${transfer.id as string}:send`,
         lines: [
           { accountId: wallet.ledger_account_id as string, direction: 'debit', amountMinor },
-          { accountId: poolAcct.id, direction: 'credit', amountMinor },
+          { accountId: walletClearingAcct.id, direction: 'credit', amountMinor },
         ],
       });
 
-      const extRes = await this.adapter.initiateCollection({
-        paymentReference: ref,
+      const extRes = await this.adapter.initiateDisbursement({
+        transferReference: ref,
         amountMinor,
         currency: 'GHS',
         rail: fs.rail as RailCode,
-        payerPhoneE164: fsPhone,
+        recipientPhoneE164: fsPhone,
+        description: `Wallet withdrawal ${ref}`,
       });
       await client.query(
         `UPDATE sika.transfers SET provider_reference = $1 WHERE id = $2`,
@@ -706,10 +716,10 @@ export class WalletService {
           livemode,
           sourceType: 'transfer',
           sourceId: transfer.id as string,
-          idempotencyKey: `transfer:${transfer.id as string}:withdraw-reversal`,
+          idempotencyKey: `transfer:${transfer.id as string}:reversal`,
           reversesId: origTx.id,
           lines: [
-            { accountId: poolAcct.id, direction: 'debit', amountMinor },
+            { accountId: walletClearingAcct.id, direction: 'debit', amountMinor },
             { accountId: wallet.ledger_account_id as string, direction: 'credit', amountMinor },
           ],
         });
@@ -733,12 +743,183 @@ export class WalletService {
         return failed.rows[0]!;
       }
 
+      if (extRes.status === 'pending') {
+        const pendingRow = await client.query(`SELECT * FROM sika.transfers WHERE id = $1`, [
+          transfer.id,
+        ]);
+        return pendingRow.rows[0]!;
+      }
+
+      const poolAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'platform',
+        ownerId: null,
+        purpose: 'pool',
+        currency: 'GHS',
+        livemode,
+        normalBalance: 'debit',
+        allowNegative: true,
+        name: `Platform pool (${livemode ? 'live' : 'test'} GHS)`,
+      });
+
+      await this.ledger.postJournal(client, {
+        type: 'wallet_withdrawal',
+        description: `Wallet withdrawal confirmed ${ref} (payout_clearing -> pool)`,
+        currency: 'GHS',
+        livemode,
+        sourceType: 'transfer',
+        sourceId: transfer.id as string,
+        idempotencyKey: `transfer:${transfer.id as string}:confirmed`,
+        lines: [
+          { accountId: walletClearingAcct.id, direction: 'debit', amountMinor },
+          { accountId: poolAcct.id, direction: 'credit', amountMinor },
+        ],
+      });
+
       const done = await client.query(
         `UPDATE sika.transfers SET status = 'succeeded', completed_at = now() WHERE id = $1 RETURNING *`,
         [transfer.id],
       );
 
       return done.rows[0]!;
+    });
+  }
+
+  /**
+   * Resolves a pending disbursement (timeout or unknown status) by querying the provider
+   * with retries. Never reverses on unknown/timeout; routes unresolved items to ops review_cases.
+   */
+  async resolvePendingDisbursement(transferId: string, maxQueryAttempts = 3) {
+    return withTransaction(this.pool, async (client) => {
+      const tRes = await client.query(
+        `SELECT t.*, w.ledger_account_id, w.livemode, w.user_id AS wallet_user_id
+         FROM sika.transfers t
+         JOIN sika.wallets w ON w.id = t.from_wallet_id
+         WHERE t.id = $1 FOR UPDATE OF t`,
+        [transferId],
+      );
+      if (tRes.rowCount === 0) throw new NotFoundException('Transfer not found');
+      const transfer = tRes.rows[0]!;
+      if (transfer.status !== 'pending') return transfer;
+
+      const providerRef = transfer.provider_reference as string | null;
+      let queryStatus: 'pending' | 'succeeded' | 'failed' | 'unknown' = 'unknown';
+      let queryMsg = 'Provider status unknown';
+
+      if (providerRef) {
+        for (let attempt = 1; attempt <= maxQueryAttempts; attempt++) {
+          const res = await this.adapter.queryTransaction(providerRef);
+          queryStatus = res.status;
+          queryMsg = res.providerMessage ?? queryMsg;
+          if (queryStatus === 'succeeded' || queryStatus === 'failed') break;
+        }
+      }
+
+      const amountMinor = toMinorUnits(transfer.amount_minor as string);
+      const livemode = Boolean(transfer.livemode);
+      const userId = transfer.wallet_user_id as string;
+
+      const walletClearingAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'wallet',
+        ownerId: userId,
+        purpose: 'payout_clearing',
+        currency: 'GHS',
+        livemode,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: `Wallet ${userId} (${livemode ? 'live' : 'test'} payout_clearing)`,
+      });
+
+      if (queryStatus === 'succeeded') {
+        const poolAcct = await this.ledger.ensureAccount(client, {
+          ownerType: 'platform',
+          ownerId: null,
+          purpose: 'pool',
+          currency: 'GHS',
+          livemode,
+          normalBalance: 'debit',
+          allowNegative: true,
+          name: `Platform pool (${livemode ? 'live' : 'test'} GHS)`,
+        });
+        await this.ledger.postJournal(client, {
+          type: transfer.kind === 'withdrawal' ? 'wallet_withdrawal' : 'payout',
+          description: `Disbursement confirmed via query ${transfer.reference as string}`,
+          currency: 'GHS',
+          livemode,
+          sourceType: 'transfer',
+          sourceId: transfer.id as string,
+          idempotencyKey: `transfer:${transfer.id as string}:confirmed`,
+          lines: [
+            { accountId: walletClearingAcct.id, direction: 'debit', amountMinor },
+            { accountId: poolAcct.id, direction: 'credit', amountMinor },
+          ],
+        });
+        const done = await client.query(
+          `UPDATE sika.transfers SET status = 'succeeded', completed_at = now() WHERE id = $1 RETURNING *`,
+          [transfer.id],
+        );
+        return done.rows[0]!;
+      }
+
+      if (queryStatus === 'failed') {
+        const origRes = await client.query(
+          `SELECT id FROM sika.ledger_transactions WHERE idempotency_key = $1`,
+          [`transfer:${transfer.id as string}:send`],
+        );
+        await this.ledger.postJournal(client, {
+          type: 'adjustment',
+          description: `Reversal of failed disbursement ${transfer.reference as string}`,
+          currency: 'GHS',
+          livemode,
+          sourceType: 'transfer',
+          sourceId: transfer.id as string,
+          idempotencyKey: `transfer:${transfer.id as string}:reversal`,
+          reversesId: (origRes.rows[0]?.id as string | undefined) ?? null,
+          lines: [
+            { accountId: walletClearingAcct.id, direction: 'debit', amountMinor },
+            { accountId: transfer.ledger_account_id as string, direction: 'credit', amountMinor },
+          ],
+        });
+        const failed = await client.query(
+          `UPDATE sika.transfers SET status = 'failed', completed_at = now() WHERE id = $1 RETURNING *`,
+          [transfer.id],
+        );
+        const userRow = await client.query(`SELECT phone_e164 FROM sika.users WHERE id = $1`, [userId]);
+        await client.query(
+          `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+           VALUES ($1, 'sms', $2, 'transfer_failed', $3::jsonb)`,
+          [
+            userId,
+            (userRow.rows[0]?.phone_e164 as string | undefined) ?? '',
+            JSON.stringify({
+              reference: transfer.reference,
+              amountMinor: amountMinor.toString(),
+              reason: queryMsg,
+            }),
+          ],
+        );
+        return failed.rows[0]!;
+      }
+
+      // Still unknown/pending after retries: do NOT reverse; route to ops review queue
+      const assessRes = await client.query(
+        `INSERT INTO sika.risk_assessments (subject_type, subject_id, score, decision, signals)
+         VALUES ('transfer', $1, 80, 'review', $2::jsonb)
+         RETURNING id`,
+        [
+          transfer.id,
+          JSON.stringify([
+            {
+              rule: 'disbursement_status_unknown',
+              weight: 80,
+              detail: `Query status '${queryStatus}' after ${maxQueryAttempts} attempts: ${queryMsg}`,
+            },
+          ]),
+        ],
+      );
+      await client.query(`INSERT INTO sika.review_cases (assessment_id) VALUES ($1)`, [
+        assessRes.rows[0]!.id,
+      ]);
+      return { ...transfer, routedToOpsReview: true, queryStatus };
     });
   }
 

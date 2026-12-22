@@ -3,13 +3,20 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { SandboxAggregatorAdapter } from '@sika/providers';
 import { AppModule } from '../app.module.js';
+import { loadConfig } from '../config.js';
 import { PG_POOL } from '../database/database.module.js';
+import { PaymentsService } from '../payments/payments.service.js';
 import { REDIS_CLIENT } from '../redis/redis.module.js';
+import { WalletService } from '../wallet/wallet.service.js';
 
 describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & Licence Flag)', () => {
   let app: INestApplication;
   let pool: pg.Pool;
+  let paymentsService: PaymentsService;
+  let walletService: WalletService;
+  const callbackSecret = loadConfig().sandboxCallbackSecret;
 
   let userAToken = '';
   let userAId = '';
@@ -31,11 +38,47 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
     expect(res.rows[0]!.debits).toBe(res.rows[0]!.credits);
   }
 
+  async function sendTransferCallback(
+    providerReference: string,
+    status: 'succeeded' | 'failed',
+    amountMinor?: number,
+    currency = 'GHS',
+  ) {
+    const body: Record<string, unknown> = { providerReference, status, currency };
+    if (amountMinor !== undefined) body.amountMinor = amountMinor;
+    const sig = SandboxAggregatorAdapter.signCallbackBody(body, callbackSecret);
+    await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', sig)
+      .send(body)
+      .expect(200);
+    await paymentsService.flushPendingCallbacks();
+  }
+
+  async function topUpAndConfirm(
+    token: string,
+    fundingSourceId: string,
+    amountMinor: number,
+    key: string,
+  ) {
+    const res = await request(app.getHttpServer())
+      .post('/v1/wallet/topup')
+      .set('Authorization', `Bearer ${token}`)
+      .set('Idempotency-Key', key)
+      .send({ fundingSourceId, amountMinor, livemode: false })
+      .expect(201);
+    expect(res.body.status).toBe('pending');
+    await sendTransferCallback(res.body.provider_reference as string, 'succeeded', amountMinor, 'GHS');
+    return res.body;
+  }
+
   beforeAll(async () => {
     const mod = await Test.createTestingModule({ imports: [AppModule] }).compile();
     app = mod.createNestApplication({ rawBody: true });
     await app.init();
     pool = app.get(PG_POOL);
+    paymentsService = app.get(PaymentsService);
+    walletService = app.get(WalletService);
     const redis = app.get<{ keys: (p: string) => Promise<string[]>; del: (...k: string[]) => Promise<number> }>(REDIS_CLIENT);
     const rlKeys = await redis.keys('ratelimit:auth:ip:*');
     if (rlKeys.length > 0) await redis.del(...rlKeys);
@@ -123,13 +166,8 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
       .send({ fundingSourceId: userAFundingId, amountMinor: 30000, livemode: false })
       .expect(400);
 
-    // Top up 30,000 pesewas (GHS 300)
-    await request(app.getHttpServer())
-      .post('/v1/wallet/topup')
-      .set('Authorization', `Bearer ${userAToken}`)
-      .set('Idempotency-Key', `wal-topup-${Date.now()}`)
-      .send({ fundingSourceId: userAFundingId, amountMinor: 30000, livemode: false })
-      .expect(201);
+    // Top up 30,000 pesewas (GHS 300) via initiateCollection -> confirmed callback
+    await topUpAndConfirm(userAToken, userAFundingId, 30000, `wal-topup-${Date.now()}`);
 
     // Name lookup by @tag and external MoMo
     const tagLookup = await request(app.getHttpServer())
@@ -257,12 +295,7 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
   });
 
   it('pays seeded billers (ecg_prepaid) and balances ledger', async () => {
-    await request(app.getHttpServer())
-      .post('/v1/wallet/topup')
-      .set('Authorization', `Bearer ${userAToken}`)
-      .set('Idempotency-Key', `wal-topup-bill-${Date.now()}`)
-      .send({ fundingSourceId: userAFundingId, amountMinor: 10000, livemode: false })
-      .expect(201);
+    await topUpAndConfirm(userAToken, userAFundingId, 10000, `wal-topup-bill-${Date.now()}`);
 
     const billers = await request(app.getHttpServer())
       .get('/v1/wallet/billers')
@@ -288,13 +321,8 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
     await assertWholeLedgerBalanced();
   });
 
-  it('runs a full Susu cycle with automatic payout and enforces PIN lockout', async () => {
-    await request(app.getHttpServer())
-      .post('/v1/wallet/topup')
-      .set('Authorization', `Bearer ${userAToken}`)
-      .set('Idempotency-Key', `wal-topup-susu-${Date.now()}`)
-      .send({ fundingSourceId: userAFundingId, amountMinor: 20000, livemode: false })
-      .expect(201);
+  it('runs a full Susu cycle with automatic payout and balances ledger', async () => {
+    await topUpAndConfirm(userAToken, userAFundingId, 20000, `wal-topup-susu-${Date.now()}`);
 
     const grpRes = await request(app.getHttpServer())
       .post('/v1/wallet/susu/groups')
@@ -336,12 +364,7 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
   });
 
   it('reverses external MoMo send when provider fails after debiting, notifies user, and balances ledger', async () => {
-    await request(app.getHttpServer())
-      .post('/v1/wallet/topup')
-      .set('Authorization', `Bearer ${userAToken}`)
-      .set('Idempotency-Key', `wal-topup-extfail-${Date.now()}`)
-      .send({ fundingSourceId: userAFundingId, amountMinor: 10000, livemode: false })
-      .expect(201);
+    await topUpAndConfirm(userAToken, userAFundingId, 10000, `wal-topup-extfail-${Date.now()}`);
 
     const beforeSum = await request(app.getHttpServer())
       .get('/v1/wallet/summary?livemode=false')
@@ -375,23 +398,46 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
     await assertWholeLedgerBalanced();
   });
 
-  it('handles top-up success and failure without crediting wallet on failure', async () => {
+  it('handles top-up via initiateCollection: credits only after confirmed, amount-matched callback and rejects mismatch/failure', async () => {
     const beforeSum = await request(app.getHttpServer())
       .get('/v1/wallet/summary?livemode=false')
       .set('Authorization', `Bearer ${userAToken}`)
       .expect(200);
     const startBal = Number(beforeSum.body.wallet.balanceMinor);
 
-    // Success top-up
-    const okTop = await request(app.getHttpServer())
+    // 1. Initiate top-up -> pending, wallet NOT credited yet
+    const pendTop = await request(app.getHttpServer())
       .post('/v1/wallet/topup')
       .set('Authorization', `Bearer ${userAToken}`)
-      .set('Idempotency-Key', `topup-ok-${Date.now()}`)
+      .set('Idempotency-Key', `topup-pend-${Date.now()}`)
       .send({ fundingSourceId: userAFundingId, amountMinor: 4000, livemode: false })
       .expect(201);
-    expect(okTop.body.status).toBe('succeeded');
+    expect(pendTop.body.status).toBe('pending');
+    expect(pendTop.body.provider_reference).toMatch(/^SBX-/);
 
-    // Link a failing MoMo source (*0000) and attempt top-up -> failed, balance unchanged
+    const midSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(Number(midSum.body.wallet.balanceMinor)).toBe(startBal);
+
+    // 2. Amount-mismatched callback must NOT credit wallet
+    await sendTransferCallback(pendTop.body.provider_reference as string, 'succeeded', 9999, 'GHS');
+    const afterMismatch = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(Number(afterMismatch.body.wallet.balanceMinor)).toBe(startBal);
+
+    // 3. Confirmed, amount-matched callback credits wallet
+    await sendTransferCallback(pendTop.body.provider_reference as string, 'succeeded', 4000, 'GHS');
+    const afterOk = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(Number(afterOk.body.wallet.balanceMinor)).toBe(startBal + 4000);
+
+    // 4. Declined top-up (*0000) -> failed, balance unchanged
     const badFs = await request(app.getHttpServer())
       .post('/v1/wallet/funding-sources')
       .set('Authorization', `Bearer ${userAToken}`)
@@ -406,11 +452,11 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
       .expect(201);
     expect(failTop.body.status).toBe('failed');
 
-    const afterSum = await request(app.getHttpServer())
+    const afterFail = await request(app.getHttpServer())
       .get('/v1/wallet/summary?livemode=false')
       .set('Authorization', `Bearer ${userAToken}`)
       .expect(200);
-    expect(Number(afterSum.body.wallet.balanceMinor)).toBe(startBal + 4000);
+    expect(Number(afterFail.body.wallet.balanceMinor)).toBe(startBal + 4000);
 
     await assertWholeLedgerBalanced();
   });
@@ -492,14 +538,17 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
       [groupId],
     );
 
-    // On due date (2026-12-10): sends SMS reminder to unpaid member (userB), does NOT pay out yet
-    const dueRun = await request(app.getHttpServer())
+    // Public HTTP endpoint must NOT exist
+    await request(app.getHttpServer())
       .post('/v1/wallet/susu/process-due')
       .set('Authorization', `Bearer ${userAToken}`)
       .send({ asOfDate: '2026-12-10', graceDays: 2 })
-      .expect(201);
-    expect(dueRun.body.remindersSent).toBeGreaterThanOrEqual(1);
-    expect(dueRun.body.cyclesPaidOut).toBe(0);
+      .expect(404);
+
+    // On due date (2026-12-10): worker/service sends SMS reminder to unpaid member (userB), does NOT pay out yet
+    const dueRun = await walletService.processSusuDueCycles({ asOfDate: '2026-12-10', graceDays: 2 });
+    expect(dueRun.remindersSent).toBeGreaterThanOrEqual(1);
+    expect(dueRun.cyclesPaidOut).toBe(0);
 
     const remNotif = await pool.query(
       `SELECT 1 FROM sika.notifications WHERE user_id = $1 AND template = 'susu_reminder'`,
@@ -514,13 +563,9 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
     const balBefore = Number(beforePayout.body.wallet.balanceMinor);
 
     // After 2-day grace (2026-12-12): pays out collected 3000 to recipient (userA), records userB's 3000 as owed
-    const graceRun = await request(app.getHttpServer())
-      .post('/v1/wallet/susu/process-due')
-      .set('Authorization', `Bearer ${userAToken}`)
-      .send({ asOfDate: '2026-12-12', graceDays: 2 })
-      .expect(201);
-    expect(graceRun.body.cyclesPaidOut).toBe(1);
-    expect(graceRun.body.owedRecorded).toBe(1);
+    const graceRun = await walletService.processSusuDueCycles({ asOfDate: '2026-12-12', graceDays: 2 });
+    expect(graceRun.cyclesPaidOut).toBe(1);
+    expect(graceRun.owedRecorded).toBe(1);
 
     const afterPayout = await request(app.getHttpServer())
       .get('/v1/wallet/summary?livemode=false')
@@ -537,6 +582,99 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
     expect(grpView.body.owedContributions[0].user_id).toBe(userBId);
     expect(grpView.body.owedContributions[0].amount_minor).toBe('3000');
     expect(grpView.body.members.find((m: { user_id: string }) => m.user_id === userBId).owedMinor).toBe('3000');
+
+    await assertWholeLedgerBalanced();
+  });
+
+  it('handles late failure callback after pending disbursement (payout_clearing -> wallet reversal)', async () => {
+    const beforeSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    const balBefore = Number(beforeSum.body.wallet.balanceMinor);
+
+    // 0277007777 (*7777) returns 'pending' from initiateDisbursement (funds in payout_clearing)
+    const pendRes = await request(app.getHttpServer())
+      .post('/v1/wallet/send')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `wal-latefail-${Date.now()}`)
+      .send({ identifier: '0277007777', rail: 'at_money', amountMinor: 2500, pin: pinA, livemode: false })
+      .expect(201);
+    expect(pendRes.body.status).toBe('pending');
+    expect(pendRes.body.provider_reference).toMatch(/^SBX-DISB-/);
+
+    // Balance is debited to payout_clearing while pending
+    const midSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(Number(midSum.body.wallet.balanceMinor)).toBe(balBefore - 2500);
+
+    // Late failure callback arrives -> reverses payout_clearing -> wallet/available + notifies user
+    await sendTransferCallback(pendRes.body.provider_reference as string, 'failed', 2500, 'GHS');
+
+    const afterSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(Number(afterSum.body.wallet.balanceMinor)).toBe(balBefore);
+
+    const tRow = await pool.query(`SELECT status FROM sika.transfers WHERE id = $1`, [pendRes.body.id]);
+    expect(tRow.rows[0]!.status).toBe('failed');
+
+    await assertWholeLedgerBalanced();
+  });
+
+  it('handles disbursement timeout: queries provider (with retry) -> settles on success, or routes unknown to ops review without reversing', async () => {
+    const beforeSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    const balBefore = Number(beforeSum.body.wallet.balanceMinor);
+
+    // 1. Timeout (*9999) -> pending, then queryTransaction returns unknown once, then succeeded on retry
+    const t1 = await request(app.getHttpServer())
+      .post('/v1/wallet/send')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `wal-to-ok-${Date.now()}`)
+      .send({ identifier: '0277009999', rail: 'at_money', amountMinor: 2000, pin: pinA, livemode: false })
+      .expect(201);
+    expect(t1.body.status).toBe('pending');
+
+    SandboxAggregatorAdapter.queueQueryResults(t1.body.provider_reference as string, [
+      { providerReference: t1.body.provider_reference as string, status: 'unknown' },
+      { providerReference: t1.body.provider_reference as string, status: 'succeeded', amountMinor: 2000n, currency: 'GHS' },
+    ]);
+    const resolved1 = await walletService.resolvePendingDisbursement(t1.body.id as string, 3);
+    expect(resolved1.status).toBe('succeeded');
+
+    // 2. Timeout (*9999) where queryTransaction stays unknown -> must NOT reverse, routes to ops review_cases
+    const t2 = await request(app.getHttpServer())
+      .post('/v1/wallet/send')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .set('Idempotency-Key', `wal-to-unk-${Date.now()}`)
+      .send({ identifier: '0277009999', rail: 'at_money', amountMinor: 1500, pin: pinA, livemode: false })
+      .expect(201);
+    expect(t2.body.status).toBe('pending');
+
+    const resolved2 = await walletService.resolvePendingDisbursement(t2.body.id as string, 2);
+    expect((resolved2 as { routedToOpsReview?: boolean }).routedToOpsReview).toBe(true);
+
+    const revRes = await pool.query(
+      `SELECT rc.status FROM sika.review_cases rc
+       JOIN sika.risk_assessments ra ON ra.id = rc.assessment_id
+       WHERE ra.subject_type = 'transfer' AND ra.subject_id = $1`,
+      [t2.body.id],
+    );
+    expect(revRes.rowCount).toBe(1);
+    expect(revRes.rows[0]!.status).toBe('open');
+
+    // Wallet was NOT reversed for the unknown-status transfer (stays in payout_clearing)
+    const afterSum = await request(app.getHttpServer())
+      .get('/v1/wallet/summary?livemode=false')
+      .set('Authorization', `Bearer ${userAToken}`)
+      .expect(200);
+    expect(Number(afterSum.body.wallet.balanceMinor)).toBe(balBefore - 2000 - 1500);
 
     await assertWholeLedgerBalanced();
   });
@@ -615,5 +753,29 @@ describe('WalletModule Phase 10 (Consumer Wallet, Susu, Billers, Tier Limits & L
       .set('Idempotency-Key', `locked-pin-${Date.now()}`)
       .send({ identifier: `@${userBTag}`, amountMinor: 100, pin: pinA, livemode: false })
       .expect(423);
+
+    // Daily pool check: liabilities (available + pending + reserve + payout_clearing) match pool + provider_clearing - susu_pot = 0 difference
+    const liabRes = await pool.query(
+      `SELECT COALESCE(SUM(lb.balance_minor), 0)::bigint AS liabilities
+       FROM sika.ledger_accounts la
+       JOIN sika.ledger_balances lb ON lb.account_id = la.id
+       WHERE la.currency = 'GHS' AND la.livemode = false
+         AND la.owner_type IN ('organization', 'wallet')
+         AND la.purpose IN ('available', 'pending', 'reserve', 'payout_clearing')`,
+    );
+    const backingRes = await pool.query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN la.owner_type = 'provider' AND la.purpose = 'provider_clearing' THEN lb.balance_minor ELSE 0 END), 0)
+         + COALESCE(SUM(CASE WHEN la.owner_type = 'platform' AND la.purpose = 'pool' THEN lb.balance_minor ELSE 0 END), 0)
+         - COALESCE(SUM(CASE WHEN la.owner_type = 'wallet' AND la.purpose = 'susu_pot' THEN lb.balance_minor ELSE 0 END), 0)
+         - COALESCE(SUM(CASE WHEN la.owner_type = 'platform' AND la.purpose = 'fees_revenue' THEN lb.balance_minor ELSE 0 END), 0)
+         AS net_backing
+       FROM sika.ledger_accounts la
+       JOIN sika.ledger_balances lb ON lb.account_id = la.id
+       WHERE la.currency = 'GHS' AND la.livemode = false`,
+    );
+    const bankPlusInTransit = BigInt(backingRes.rows[0]!.net_backing as string);
+    const liabilities = BigInt(liabRes.rows[0]!.liabilities as string);
+    expect(bankPlusInTransit - liabilities).toBe(0n);
   });
 });

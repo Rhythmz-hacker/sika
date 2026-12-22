@@ -2,7 +2,11 @@ import { Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { createPool } from '@sika/ledger';
 import pg from 'pg';
-import { DAILY_POOL_CHECK_SCHEDULE, WorkerService } from './worker.service.js';
+import {
+  DAILY_POOL_CHECK_SCHEDULE,
+  DAILY_SUSU_DUE_SCHEDULE,
+  WorkerService,
+} from './worker.service.js';
 
 const QUEUE_NAME = 'sika-jobs';
 
@@ -37,6 +41,11 @@ async function bootstrap() {
     DAILY_POOL_CHECK_SCHEDULE,
     { name: 'daily-pool-check' },
   );
+  await queue.upsertJobScheduler(
+    'susu-due-cycles',
+    DAILY_SUSU_DUE_SCHEDULE,
+    { name: 'susu-due-cycles' },
+  );
   if (migrationPool) {
     await queue.upsertJobScheduler(
       'monthly-partitions',
@@ -61,6 +70,8 @@ async function bootstrap() {
           return service.releaseExpiredSettlementHolds();
         case 'daily-pool-check':
           return service.runDailyPoolCheck();
+        case 'susu-due-cycles':
+          return service.processSusuDueCycles();
         case 'monthly-partitions':
           return service.ensureMonthlyPartitions();
         default:

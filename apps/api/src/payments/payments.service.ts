@@ -628,6 +628,9 @@ export class PaymentsService {
         [cb.provider_id, parsed.providerReference],
       );
       if (attemptRes.rowCount === 0) {
+        const handledTransfer = await this.processTransferCallbackInTx(client, parsed, callbackId);
+        if (handledTransfer) return;
+
         await client.query(
           `UPDATE provider_callbacks SET processed_at = now(), processing_error = 'payment_attempt not found' WHERE id = $1`,
           [callbackId],
@@ -961,5 +964,224 @@ export class PaymentsService {
       succeededAt: row.succeeded_at,
       createdAt: row.created_at,
     };
+  }
+
+  private async processTransferCallbackInTx(
+    client: pg.PoolClient,
+    parsed: {
+      providerReference: string;
+      status: 'succeeded' | 'failed';
+      amountMinor?: bigint;
+      currency?: string;
+      failureMessage?: string;
+    },
+    callbackId: string,
+  ): Promise<boolean> {
+    const tRes = await client.query(
+      `SELECT * FROM sika.transfers WHERE provider_reference = $1 FOR UPDATE`,
+      [parsed.providerReference],
+    );
+    if (tRes.rowCount === 0) return false;
+
+    const transfer = tRes.rows[0]!;
+    if (transfer.status === 'succeeded' || transfer.status === 'failed') {
+      await client.query(`UPDATE sika.provider_callbacks SET processed_at = now() WHERE id = $1`, [
+        callbackId,
+      ]);
+      return true;
+    }
+
+    const amountMinor = toMinorUnits(transfer.amount_minor as string);
+    const currency = transfer.currency as CurrencyCode;
+
+    if (transfer.kind === 'topup') {
+      const wRes = await client.query(`SELECT * FROM sika.wallets WHERE id = $1`, [
+        transfer.to_wallet_id,
+      ]);
+      const wallet = wRes.rows[0]!;
+      const livemode = Boolean(wallet.livemode);
+
+      if (parsed.status === 'succeeded') {
+        const amountMismatch = parsed.amountMinor !== undefined && parsed.amountMinor !== amountMinor;
+        const currencyMismatch =
+          parsed.currency !== undefined && parsed.currency !== currency;
+        if (amountMismatch || currencyMismatch) {
+          const mismatchMsg = `Top-up callback mismatch for ${transfer.reference as string}: expected ${amountMinor} ${currency}, got ${parsed.amountMinor ?? '?'} ${parsed.currency ?? currency}`;
+          await client.query(
+            `UPDATE sika.provider_callbacks SET processed_at = now(), processing_error = $1 WHERE id = $2`,
+            [mismatchMsg, callbackId],
+          );
+          const assessRes = await client.query(
+            `INSERT INTO sika.risk_assessments (subject_type, subject_id, score, decision, signals)
+             VALUES ('transfer', $1, 95, 'review', $2::jsonb) RETURNING id`,
+            [
+              transfer.id,
+              JSON.stringify([{ rule: 'topup_callback_mismatch', weight: 95, detail: mismatchMsg }]),
+            ],
+          );
+          await client.query(`INSERT INTO sika.review_cases (assessment_id) VALUES ($1)`, [
+            assessRes.rows[0]!.id,
+          ]);
+          return true;
+        }
+
+        const clearingAcct = await this.ledger.ensureAccount(client, {
+          ownerType: 'provider',
+          ownerId: null,
+          purpose: 'provider_clearing',
+          currency,
+          livemode,
+          normalBalance: 'debit',
+          allowNegative: true,
+          name: `Provider clearing (${livemode ? 'live' : 'test'} ${currency})`,
+        });
+
+        await this.ledger.postJournal(client, {
+          type: 'wallet_topup',
+          description: `Wallet top-up ${transfer.reference as string}`,
+          currency,
+          livemode,
+          sourceType: 'transfer',
+          sourceId: transfer.id as string,
+          idempotencyKey: `transfer:${transfer.id as string}:topup`,
+          lines: [
+            { accountId: clearingAcct.id, direction: 'debit', amountMinor },
+            { accountId: wallet.ledger_account_id as string, direction: 'credit', amountMinor },
+          ],
+        });
+
+        await client.query(
+          `UPDATE sika.transfers SET status = 'succeeded', completed_at = now() WHERE id = $1`,
+          [transfer.id],
+        );
+      } else {
+        await client.query(
+          `UPDATE sika.transfers SET status = 'failed', completed_at = now() WHERE id = $1`,
+          [transfer.id],
+        );
+        const userRow = await client.query(`SELECT phone_e164 FROM sika.users WHERE id = $1`, [
+          transfer.initiated_by,
+        ]);
+        await client.query(
+          `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+           VALUES ($1, 'sms', $2, 'topup_failed', $3::jsonb)`,
+          [
+            transfer.initiated_by,
+            (userRow.rows[0]?.phone_e164 as string | undefined) ?? '',
+            JSON.stringify({
+              reference: transfer.reference,
+              amountMinor: amountMinor.toString(),
+              reason: parsed.failureMessage ?? 'Top-up failed at provider',
+            }),
+          ],
+        );
+      }
+
+      await client.query(`UPDATE sika.provider_callbacks SET processed_at = now() WHERE id = $1`, [
+        callbackId,
+      ]);
+      return true;
+    }
+
+    // Disbursement callbacks (to_external_momo, withdrawal)
+    if (transfer.kind === 'to_external_momo' || transfer.kind === 'withdrawal') {
+      const wRes = await client.query(`SELECT * FROM sika.wallets WHERE id = $1`, [
+        transfer.from_wallet_id,
+      ]);
+      const wallet = wRes.rows[0]!;
+      const livemode = Boolean(wallet.livemode);
+      const userId = wallet.user_id as string;
+
+      const walletClearingAcct = await this.ledger.ensureAccount(client, {
+        ownerType: 'wallet',
+        ownerId: userId,
+        purpose: 'payout_clearing',
+        currency,
+        livemode,
+        normalBalance: 'credit',
+        allowNegative: false,
+        name: `Wallet ${userId} (${livemode ? 'live' : 'test'} payout_clearing)`,
+      });
+
+      if (parsed.status === 'succeeded') {
+        const poolAcct = await this.ledger.ensureAccount(client, {
+          ownerType: 'platform',
+          ownerId: null,
+          purpose: 'pool',
+          currency,
+          livemode,
+          normalBalance: 'debit',
+          allowNegative: true,
+          name: `Platform pool (${livemode ? 'live' : 'test'} ${currency})`,
+        });
+
+        await this.ledger.postJournal(client, {
+          type: transfer.kind === 'withdrawal' ? 'wallet_withdrawal' : 'payout',
+          description: `Disbursement confirmed ${transfer.reference as string} (payout_clearing -> pool)`,
+          currency,
+          livemode,
+          sourceType: 'transfer',
+          sourceId: transfer.id as string,
+          idempotencyKey: `transfer:${transfer.id as string}:confirmed`,
+          lines: [
+            { accountId: walletClearingAcct.id, direction: 'debit', amountMinor },
+            { accountId: poolAcct.id, direction: 'credit', amountMinor },
+          ],
+        });
+
+        await client.query(
+          `UPDATE sika.transfers SET status = 'succeeded', completed_at = now() WHERE id = $1`,
+          [transfer.id],
+        );
+      } else {
+        const origRes = await client.query(
+          `SELECT id FROM sika.ledger_transactions WHERE idempotency_key = $1`,
+          [`transfer:${transfer.id as string}:send`],
+        );
+        await this.ledger.postJournal(client, {
+          type: 'adjustment',
+          description: `Reversal of failed disbursement ${transfer.reference as string}`,
+          currency,
+          livemode,
+          sourceType: 'transfer',
+          sourceId: transfer.id as string,
+          idempotencyKey: `transfer:${transfer.id as string}:reversal`,
+          reversesId: (origRes.rows[0]?.id as string | undefined) ?? null,
+          lines: [
+            { accountId: walletClearingAcct.id, direction: 'debit', amountMinor },
+            { accountId: wallet.ledger_account_id as string, direction: 'credit', amountMinor },
+          ],
+        });
+
+        await client.query(
+          `UPDATE sika.transfers SET status = 'failed', completed_at = now() WHERE id = $1`,
+          [transfer.id],
+        );
+        const userRow = await client.query(`SELECT phone_e164 FROM sika.users WHERE id = $1`, [
+          userId,
+        ]);
+        await client.query(
+          `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+           VALUES ($1, 'sms', $2, $3, $4::jsonb)`,
+          [
+            userId,
+            (userRow.rows[0]?.phone_e164 as string | undefined) ?? '',
+            transfer.kind === 'withdrawal' ? 'withdrawal_failed' : 'transfer_failed',
+            JSON.stringify({
+              reference: transfer.reference,
+              amountMinor: amountMinor.toString(),
+              reason: parsed.failureMessage ?? 'Disbursement failed at provider',
+            }),
+          ],
+        );
+      }
+
+      await client.query(`UPDATE sika.provider_callbacks SET processed_at = now() WHERE id = $1`, [
+        callbackId,
+      ]);
+      return true;
+    }
+
+    return false;
   }
 }

@@ -174,9 +174,4 @@ export class WalletController {
   getSusuGroup(@Param('groupId') groupId: string) {
     return this.wallet.getSusuGroup(groupId);
   }
-
-  @Post('susu/process-due')
-  processSusuDue(@Body() body: { asOfDate?: string; graceDays?: number }) {
-    return this.wallet.processSusuDueCycles(body);
-  }
 }
