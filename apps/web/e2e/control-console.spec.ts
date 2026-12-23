@@ -341,17 +341,13 @@ test.describe('Part 3: /console, /control & middleware E2E', () => {
       await page.waitForURL(/\/(control|dashboard)/);
 
       await page.goto('/control');
-      // Risk & Compliance is refused for support (403 alert)
-      await page.getByRole('button', { name: 'Risk & Compliance' }).click();
-      await expect(page.locator('[role="alert"]:not(#__next-route-announcer__)')).toBeVisible();
-
       // Wallets & Susu loads for support
       await page.getByRole('button', { name: 'Wallets & Susu' }).click();
       await expect(page.getByRole('heading', { name: 'Wallet Users & Susu' })).toBeVisible();
 
-      // Providers & System is refused for support
-      await page.getByRole('button', { name: 'Providers & System' }).click();
-      await expect(page.locator('[role="alert"]:not(#__next-route-announcer__)')).toBeVisible();
+      // Risk & Compliance and Providers & System are hidden from sidebar for support
+      await expect(page.getByRole('button', { name: 'Risk & Compliance' })).not.toBeVisible();
+      await expect(page.getByRole('button', { name: 'Providers & System' })).not.toBeVisible();
 
       // Comms, Pricing & Settings loads
       await page.getByRole('button', { name: 'Comms, Pricing & Settings' }).click();

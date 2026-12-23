@@ -24,6 +24,7 @@ import {
   ControlStep9Panel,
   ControlWalletsSusuPanel,
 } from '@/components/control-steps-6-9';
+import { canAccessControlTab } from '@/lib/control-permissions';
 import { bffFetch } from '@/lib/browser-api';
 
 interface ControlHome {
@@ -51,6 +52,7 @@ interface ControlHome {
     recon_exceptions: number;
     failed_webhooks: number;
     pool_balanced: boolean;
+    active_super_admins?: number;
   };
   providers: Array<{ id: string; code: string; name: string; circuit_state: string }>;
 }
@@ -114,6 +116,7 @@ const PIE_COLORS = ['#E2A72E', '#0072B2', '#B4442B', '#0F3D2E'];
 export default function SikaControlPage() {
   const router = useRouter();
   const [role, setRole] = useState<string>('');
+  const [roles, setRoles] = useState<string[]>([]);
   const [tab, setTab] = useState<
     | 'home'
     | 'merchants'
@@ -152,13 +155,16 @@ export default function SikaControlPage() {
   async function loadAll(selectedDays = days) {
     setError(null);
     const [meRes, homeRes, merchRes, kycRes, devRes] = await Promise.all([
-      bffFetch<{ platformRole: string }>('/api/proxy/control/me'),
+      bffFetch<{ platformRole: string; platformRoles?: string[] }>('/api/proxy/control/me'),
       bffFetch<ControlHome>(`/api/proxy/control/home?days=${selectedDays}`),
       bffFetch<MerchantRow[]>('/api/proxy/control/merchants'),
       bffFetch<KycQueueRow[]>('/api/proxy/control/kyc-queue?status=in_review'),
       bffFetch<DevPartnerData>('/api/proxy/control/developers'),
     ]);
-    if (meRes.ok) setRole(meRes.data.platformRole);
+    if (meRes.ok) {
+      setRole(meRes.data.platformRole);
+      setRoles(meRes.data.platformRoles ?? [meRes.data.platformRole]);
+    }
     if (homeRes.ok) setHome(homeRes.data);
     if (merchRes.ok) setMerchants(merchRes.data);
     if (kycRes.ok) setKycQueue(kycRes.data);
@@ -304,7 +310,9 @@ export default function SikaControlPage() {
               ['providers', 'Providers & System', null],
               ['step9', 'Comms, Pricing & Settings', null],
             ] as const
-          ).map(([id, label, badge]) => (
+          )
+            .filter(([id]) => roles.length === 0 || canAccessControlTab(roles, id))
+            .map(([id, label, badge]) => (
             <button
               key={id}
               type="button"
@@ -321,6 +329,15 @@ export default function SikaControlPage() {
               )}
             </button>
           ))}
+          {roles.includes('super_admin') && (
+            <Link
+              href="/control/settings/staff"
+              className="w-full min-h-[44px] px-3 rounded-xl text-sm font-semibold flex items-center justify-between"
+              style={{ color: '#14201B' }}
+            >
+              <span>Staff &amp; roles</span>
+            </Link>
+          )}
         </aside>
 
         <main className="flex-1 p-4 sm:p-6 space-y-5">
@@ -377,6 +394,18 @@ export default function SikaControlPage() {
 
           {tab === 'home' && home && (
             <div className="space-y-5">
+              {home.needsAttention.active_super_admins === 1 && (
+                <div className="p-3 rounded-xl border text-sm flex flex-wrap items-center justify-between gap-2 bg-[#E2A72E]/20" style={{ borderColor: '#E2A72E' }}>
+                  <span>
+                    <strong>Only one super admin</strong> — add a second for safety
+                  </span>
+                  {roles.includes('super_admin') && (
+                    <Link href="/control/settings/staff" className="underline font-bold">
+                      Add second super admin
+                    </Link>
+                  )}
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h1 className="text-2xl font-bold">Command Centre</h1>
                 <div className="flex gap-2">

@@ -44,6 +44,11 @@ export async function middleware(req: NextRequest) {
     redir.headers.set('Cache-Control', 'no-store, private');
     return redir;
   }
+  if (pathname === '/control/invite' || pathname.startsWith('/control/invite/')) {
+    const res = NextResponse.next();
+    res.headers.set('Cache-Control', 'no-store, private');
+    return res;
+  }
   const accessToken = req.cookies.get(ACCESS_COOKIE)?.value;
   const refreshToken = req.cookies.get(REFRESH_COOKIE)?.value;
 

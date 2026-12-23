@@ -8,12 +8,14 @@ import { ControlFinanceService } from './control-finance.service.js';
 import { ControlOpsSysService } from './control-ops-sys.service.js';
 import { ControlRiskService } from './control-risk.service.js';
 import { ControlService } from './control.service.js';
+import { ControlStaffService } from './control-staff.service.js';
 import { ControlTransactionsService } from './control-transactions.service.js';
 import { ControlWalletsSusuService } from './control-wallets-susu.service.js';
+import { StaffInviteController } from './staff-invite.controller.js';
 
 @Module({
   imports: [AuthModule, LedgerModule, StorageModule, OpsModule],
-  controllers: [ControlController],
+  controllers: [ControlController, StaffInviteController],
   providers: [
     ControlService,
     ControlTransactionsService,
@@ -21,6 +23,7 @@ import { ControlWalletsSusuService } from './control-wallets-susu.service.js';
     ControlRiskService,
     ControlWalletsSusuService,
     ControlOpsSysService,
+    ControlStaffService,
   ],
   exports: [
     ControlService,
@@ -29,6 +32,7 @@ import { ControlWalletsSusuService } from './control-wallets-susu.service.js';
     ControlRiskService,
     ControlWalletsSusuService,
     ControlOpsSysService,
+    ControlStaffService,
   ],
 })
 export class ControlModule {}

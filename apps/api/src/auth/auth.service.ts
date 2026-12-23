@@ -869,15 +869,21 @@ export class AuthService implements OnModuleInit {
 
   async getMe(userId: string) {
     const res = await this.pool.query(
-      `SELECT id, full_name, email, phone_e164, phone_verified_at, email_verified_at,
-              preferred_language, platform_role, status, created_at
-       FROM sika.users WHERE id = $1`,
+      `SELECT u.id, u.full_name, u.email, u.phone_e164, u.phone_verified_at, u.email_verified_at,
+              u.preferred_language, u.platform_role, u.status, u.created_at,
+              COALESCE(array_agg(sr.role::text) FILTER (WHERE sr.role IS NOT NULL), '{}') AS staff_roles
+       FROM sika.users u
+       LEFT JOIN sika.staff_roles sr ON sr.user_id = u.id
+       WHERE u.id = $1
+       GROUP BY u.id`,
       [userId],
     );
     if (res.rowCount === 0) {
       throw new UnauthorizedException('User not found');
     }
     const row = res.rows[0]!;
+    const roleSet = new Set<string>(((row.staff_roles as string[]) ?? []).filter((r) => r && r !== 'none'));
+    if (row.platform_role && row.platform_role !== 'none') roleSet.add(row.platform_role as string);
     return {
       id: row.id as string,
       fullName: row.full_name as string,
@@ -887,6 +893,7 @@ export class AuthService implements OnModuleInit {
       emailVerifiedAt: row.email_verified_at,
       preferredLanguage: row.preferred_language as string,
       platformRole: row.platform_role as string,
+      platformRoles: Array.from(roleSet),
       status: row.status as string,
       createdAt: row.created_at,
     };

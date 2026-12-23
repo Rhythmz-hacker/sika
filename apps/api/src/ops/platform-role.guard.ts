@@ -15,6 +15,15 @@ import { PG_POOL } from '../database/database.module.js';
 export const PLATFORM_ROLES_KEY = 'platform_roles';
 export const RequirePlatformRoles = (...roles: string[]) => SetMetadata(PLATFORM_ROLES_KEY, roles);
 
+const ROLE_PRIORITY: Record<string, number> = {
+  super_admin: 5,
+  ops_admin: 4,
+  finance: 3,
+  risk_analyst: 2,
+  support: 1,
+  none: 0,
+};
+
 @Injectable()
 export class PlatformRoleGuard implements CanActivate {
   constructor(
@@ -30,33 +39,49 @@ export class PlatformRoleGuard implements CanActivate {
     }
 
     const res = await this.pool.query(
-      `SELECT platform_role, status FROM sika.users WHERE id = $1`,
+      `SELECT u.platform_role, u.status,
+              COALESCE(array_agg(sr.role::text) FILTER (WHERE sr.role IS NOT NULL), '{}') AS staff_roles
+       FROM sika.users u
+       LEFT JOIN sika.staff_roles sr ON sr.user_id = u.id
+       WHERE u.id = $1
+       GROUP BY u.id`,
       [userId],
     );
     if (res.rowCount === 0 || res.rows[0]!.status !== 'active') {
       throw new ForbiddenException('Platform access denied');
     }
 
-    const role = res.rows[0]!.platform_role as string;
-    if (req.user) {
-      req.user.platformRole = role as AuthenticatedUser['platformRole'];
+    const baseRole = res.rows[0]!.platform_role as string;
+    const rawArr = (res.rows[0]!.staff_roles as string[]) ?? [];
+    const roleSet = new Set<string>(rawArr.filter((r) => r && r !== 'none'));
+    if (baseRole && baseRole !== 'none') {
+      roleSet.add(baseRole);
     }
+    const effectiveRoles = Array.from(roleSet);
+    const highestRole =
+      effectiveRoles.sort((a, b) => (ROLE_PRIORITY[b] ?? 0) - (ROLE_PRIORITY[a] ?? 0))[0] ??
+      'none';
+
+    if (req.user) {
+      req.user.platformRole = highestRole;
+      req.user.platformRoles = effectiveRoles;
+    }
+
     const required = this.reflector.getAllAndOverride<string[]>(PLATFORM_ROLES_KEY, [
       context.getHandler(),
       context.getClass(),
     ]);
 
     if (!required || required.length === 0) {
-      if (role === 'none') {
+      if (effectiveRoles.length === 0) {
         throw new ForbiddenException('Platform staff role required');
       }
       return true;
     }
 
-    if (!required.includes(role)) {
-      throw new ForbiddenException(`Requires platform role: ${required.join(', ')}`);
+    if (!effectiveRoles.some((r) => required.includes(r))) {
+      throw new ForbiddenException('Insufficient platform role');
     }
-
     return true;
   }
 }

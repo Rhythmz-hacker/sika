@@ -22,6 +22,7 @@ import { ControlFinanceService } from './control-finance.service.js';
 import { ControlOpsSysService } from './control-ops-sys.service.js';
 import { ControlRiskService } from './control-risk.service.js';
 import { ControlService } from './control.service.js';
+import { ControlStaffService } from './control-staff.service.js';
 import { ControlTransactionsService } from './control-transactions.service.js';
 import { ControlWalletsSusuService } from './control-wallets-susu.service.js';
 
@@ -35,6 +36,7 @@ export class ControlController {
     @Inject(ControlRiskService) private readonly risk: ControlRiskService,
     @Inject(ControlWalletsSusuService) private readonly walletsSusu: ControlWalletsSusuService,
     @Inject(ControlOpsSysService) private readonly opsSys: ControlOpsSysService,
+    @Inject(ControlStaffService) private readonly staff: ControlStaffService,
     @Inject(OpsService) private readonly ops: OpsService,
   ) {}
 
@@ -44,6 +46,7 @@ export class ControlController {
     return {
       userId: user.userId,
       platformRole: user.platformRole,
+      platformRoles: user.platformRoles ?? [user.platformRole],
     };
   }
 
@@ -571,6 +574,46 @@ export class ControlController {
     return this.opsSys.getSettings(user.platformRole, user.userId);
   }
 
+  // ---- Staff & Roles Management (super_admin ONLY) ----
+  @Get('settings/staff')
+  @RequirePlatformRoles('super_admin')
+  listStaffMembers() {
+    return this.staff.listStaff();
+  }
+
+  @Post('settings/staff/invite')
+  @RequirePlatformRoles('super_admin')
+  inviteStaffMember(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { fullName: string; email: string; phone: string; roles: string[]; reason: string },
+    @Req() req: Request,
+  ) {
+    return this.staff.inviteStaff(user.userId, body, req.ip);
+  }
+
+  @Patch('settings/staff/:userId/roles')
+  @RequirePlatformRoles('super_admin')
+  changeStaffRoles(
+    @Param('userId') userId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { roles: string[]; reason: string },
+    @Req() req: Request,
+  ) {
+    return this.staff.changeStaffRoles(userId, user.userId, body.roles, body.reason, req.ip);
+  }
+
+  @Post('settings/staff/role-requests/:reqId/decide')
+  @HttpCode(200)
+  @RequirePlatformRoles('super_admin')
+  decideStaffRoleRequest(
+    @Param('reqId') reqId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { decision: 'approved' | 'rejected'; reason: string },
+    @Req() req: Request,
+  ) {
+    return this.staff.decideRoleChangeRequest(reqId, user.userId, body.decision, body.reason, req.ip);
+  }
+
   @Patch('settings/staff/:userId/role')
   @RequirePlatformRoles('super_admin')
   updateStaffRole(
@@ -588,8 +631,57 @@ export class ControlController {
     @Param('userId') userId: string,
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: { reason: string },
+    @Req() req: Request,
   ) {
-    return this.opsSys.deactivateStaff(userId, user.userId, body.reason);
+    return this.staff.deactivateStaff(userId, user.userId, body.reason, req.ip);
+  }
+
+  @Post('settings/staff/:userId/reactivate')
+  @HttpCode(200)
+  @RequirePlatformRoles('super_admin')
+  reactivateStaff(
+    @Param('userId') userId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+    @Req() req: Request,
+  ) {
+    return this.staff.reactivateStaff(userId, user.userId, body.reason, req.ip);
+  }
+
+  @Post('settings/staff/:userId/force-signout')
+  @HttpCode(200)
+  @RequirePlatformRoles('super_admin')
+  forceSignOutStaff(
+    @Param('userId') userId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+    @Req() req: Request,
+  ) {
+    return this.staff.forceSignOutStaff(userId, user.userId, body.reason, req.ip);
+  }
+
+  @Post('settings/staff/invites/:inviteId/resend')
+  @HttpCode(200)
+  @RequirePlatformRoles('super_admin')
+  resendStaffInvite(
+    @Param('inviteId') inviteId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+    @Req() req: Request,
+  ) {
+    return this.staff.resendInvite(inviteId, user.userId, body.reason, req.ip);
+  }
+
+  @Post('settings/staff/invites/:inviteId/cancel')
+  @HttpCode(200)
+  @RequirePlatformRoles('super_admin')
+  cancelStaffInvite(
+    @Param('inviteId') inviteId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+    @Req() req: Request,
+  ) {
+    return this.staff.cancelInvite(inviteId, user.userId, body.reason, req.ip);
   }
 
   @Patch('settings/config/:key')

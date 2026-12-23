@@ -213,7 +213,8 @@ export class ControlService {
            (SELECT COUNT(*)::int FROM sika.payouts WHERE status = 'pending') AS payouts_pending,
            (SELECT COUNT(*)::int FROM sika.reconciliation_items WHERE resolution = 'none' AND match <> 'matched') AS recon_exceptions,
            (SELECT COUNT(*)::int FROM sika.webhook_deliveries WHERE status IN ('failed', 'gave_up')) AS failed_webhooks,
-           (SELECT COALESCE((SELECT difference_minor = 0 FROM sika.pool_balance_snapshots ORDER BY taken_at DESC LIMIT 1), true)) AS pool_balanced`,
+           (SELECT COALESCE((SELECT difference_minor = 0 FROM sika.pool_balance_snapshots ORDER BY taken_at DESC LIMIT 1), true)) AS pool_balanced,
+           (SELECT COUNT(DISTINCT u.id)::int FROM sika.users u LEFT JOIN sika.staff_roles sr ON sr.user_id = u.id WHERE u.status = 'active' AND (u.platform_role = 'super_admin' OR sr.role = 'super_admin')) AS active_super_admins`,
       ),
       this.pool.query(
         `SELECT id, code, name, CASE WHEN active THEN 'healthy' ELSE 'disabled' END AS circuit_state, created_at AS updated_at
