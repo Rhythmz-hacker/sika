@@ -14,6 +14,7 @@ import { Redis } from 'ioredis';
 import { withTransaction } from '@sika/ledger';
 import { normalizeGhanaPhone } from '@sika/shared';
 import { AuthService } from '../auth/auth.service.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
 import { PG_POOL } from '../database/database.module.js';
 import { REDIS_CLIENT } from '../redis/redis.module.js';
 
@@ -55,6 +56,7 @@ export class ControlStaffService {
     @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
     @Inject(AuthService) private readonly auth: AuthService,
+    @Inject(NotificationsService) private readonly notifications: NotificationsService,
   ) {}
 
   private validateRoles(roles: string[]): StaffRole[] {
@@ -238,6 +240,18 @@ export class ControlStaffService {
         ],
       );
 
+      await this.notifications.enqueueEmail(client, {
+        to: email,
+        template: 'staff_invite',
+        data: {
+          fullName: body.fullName.trim(),
+          roles: assignedRoles,
+          inviteUrl: `${this.notifications.getAppBaseUrl()}/control/invite?token=${rawToken}`,
+        },
+        userId,
+        eventId: `staff_invite:${inviteId}`,
+      });
+
       return {
         inviteId,
         userId,
@@ -250,8 +264,9 @@ export class ControlStaffService {
       };
     });
 
-    const showLink = process.env.STAGING_INVITE_LINK_VISIBLE === 'true';
-    const appBaseUrl = (process.env.APP_BASE_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
+    const emailMode = (process.env.EMAIL_PROVIDER ?? 'log').trim().toLowerCase();
+    const showLink = emailMode === 'log' || process.env.STAGING_INVITE_LINK_VISIBLE === 'true';
+    const appBaseUrl = this.notifications.getAppBaseUrl();
     return {
       ...result,
       ...(showLink
@@ -342,6 +357,23 @@ export class ControlStaffService {
           ip ?? null,
         ],
       );
+      const uRes = await client.query<{ email: string | null; full_name: string }>(
+        `SELECT email, full_name FROM sika.users WHERE id = $1`,
+        [targetUserId],
+      );
+      if (uRes.rows[0]?.email) {
+        await this.notifications.enqueueEmail(client, {
+          to: uRes.rows[0].email,
+          template: 'staff_role_changed',
+          data: {
+            fullName: uRes.rows[0].full_name,
+            roles: nextRoles,
+            reason: reason.trim(),
+            controlUrl: `${this.notifications.getAppBaseUrl()}/control`,
+          },
+          userId: targetUserId,
+        });
+      }
       return { status: 'updated', userId: targetUserId, roles: nextRoles };
     });
   }
@@ -424,6 +456,21 @@ export class ControlStaffService {
       }
 
       await client.query(`UPDATE sika.users SET status = 'suspended' WHERE id = $1`, [targetUserId]);
+      const deactUser = await client.query<{ email: string | null; full_name: string }>(
+        `SELECT email, full_name FROM sika.users WHERE id = $1`,
+        [targetUserId],
+      );
+      if (deactUser.rows[0]?.email) {
+        await this.notifications.enqueueEmail(client, {
+          to: deactUser.rows[0].email,
+          template: 'staff_deactivated',
+          data: {
+            fullName: deactUser.rows[0].full_name,
+            reason: reason.trim(),
+          },
+          userId: targetUserId,
+        });
+      }
       await client.query(
         `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
         [targetUserId],
@@ -502,11 +549,29 @@ export class ControlStaffService {
          VALUES ('user', $1, 'control.staff_invite_resent', 'user', $2, $3::jsonb, $4::inet)`,
         [actorId, old.user_id, JSON.stringify({ inviteId: ins.rows[0]!.id, reason: reason.trim() }), ip ?? null],
       );
+      const resendUser = await client.query<{ email: string | null; full_name: string }>(
+        `SELECT email, full_name FROM sika.users WHERE id = $1`,
+        [old.user_id],
+      );
+      if (resendUser.rows[0]?.email) {
+        await this.notifications.enqueueEmail(client, {
+          to: resendUser.rows[0].email,
+          template: 'staff_invite',
+          data: {
+            fullName: resendUser.rows[0].full_name,
+            roles: old.roles as string[],
+            inviteUrl: `${this.notifications.getAppBaseUrl()}/control/invite?token=${rawToken}`,
+          },
+          userId: old.user_id as string,
+          eventId: `staff_invite:${ins.rows[0]!.id}`,
+        });
+      }
       return { inviteId: ins.rows[0]!.id as string, expiresAt: expiresAt.toISOString() };
     });
 
-    const showLink = process.env.STAGING_INVITE_LINK_VISIBLE === 'true';
-    const appBaseUrl = (process.env.APP_BASE_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
+    const emailMode = (process.env.EMAIL_PROVIDER ?? 'log').trim().toLowerCase();
+    const showLink = emailMode === 'log' || process.env.STAGING_INVITE_LINK_VISIBLE === 'true';
+    const appBaseUrl = this.notifications.getAppBaseUrl();
     return {
       ...out,
       ...(showLink

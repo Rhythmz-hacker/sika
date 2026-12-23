@@ -17,6 +17,7 @@ import { withTransaction } from '@sika/ledger';
 import { hashForLookup, normalizeGhanaPhone } from '@sika/shared';
 import { loadConfig } from '../config.js';
 import { PG_POOL } from '../database/database.module.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
 import { REDIS_CLIENT } from '../redis/redis.module.js';
 import { OtpDispatcher } from './otp.dispatcher.js';
 import type { AuthenticatedUser, OtpChannel, OtpPurpose, TokenPair } from './auth.types.js';
@@ -96,6 +97,7 @@ export class AuthService implements OnModuleInit {
     @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
     @Inject(OtpDispatcher) private readonly otpDispatcher: OtpDispatcher,
+    @Inject(NotificationsService) private readonly notifications: NotificationsService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -146,6 +148,23 @@ export class AuthService implements OnModuleInit {
           ip: input.ip,
           userAgent: input.userAgent,
         });
+        if (user.email) {
+          const verifyToken = await this.notifications.createActionToken(client, {
+            userId: user.id as string,
+            purpose: 'verify_email',
+            ttlSeconds: 24 * 60 * 60,
+          });
+          await this.notifications.enqueueEmail(client, {
+            to: user.email as string,
+            template: 'verify_email',
+            data: {
+              fullName: user.full_name as string,
+              verifyUrl: `${this.notifications.getAppBaseUrl()}/verify-email?token=${verifyToken}`,
+            },
+            userId: user.id as string,
+            eventId: `register:${user.id}`,
+          });
+        }
         return { user, tokens };
       });
 
@@ -374,11 +393,18 @@ export class AuthService implements OnModuleInit {
             );
           }
           if (user.email) {
-            await client.query(
-              `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
-               VALUES ($1, 'email', $2, 'new_device_signin', $3::jsonb)`,
-              [user.id, user.email, vars],
-            );
+            await this.notifications.enqueueEmail(client, {
+              to: user.email as string,
+              template: 'new_device_signin',
+              data: {
+                fullName: user.full_name as string,
+                device: devInfo.deviceName,
+                location: devInfo.locationApprox,
+                time: new Date().toUTCString(),
+                notYouUrl: `${this.notifications.getAppBaseUrl()}/dashboard/settings/security`,
+              },
+              userId: user.id as string,
+            });
           }
         }
 
@@ -735,11 +761,27 @@ export class AuthService implements OnModuleInit {
     }
     const newHash = await argon2.hash(newPassword, { type: argon2.argon2id });
     await withTransaction(this.pool, async (client) => {
-      await client.query(`UPDATE sika.users SET password_hash = $1 WHERE id = $2`, [newHash, userId]);
+      const updated = await client.query<{ email: string | null; full_name: string }>(
+        `UPDATE sika.users SET password_hash = $1 WHERE id = $2 RETURNING email, full_name`,
+        [newHash, userId],
+      );
       await client.query(
         `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
         [userId],
       );
+      const u = updated.rows[0];
+      if (u?.email) {
+        await this.notifications.enqueueEmail(client, {
+          to: u.email,
+          template: 'password_changed',
+          data: {
+            fullName: u.full_name,
+            changedAt: new Date().toUTCString(),
+            securityUrl: `${this.notifications.getAppBaseUrl()}/dashboard/settings/security`,
+          },
+          userId,
+        });
+      }
     });
   }
 

@@ -9,6 +9,7 @@ import {
 import type pg from 'pg';
 import { Redis } from 'ioredis';
 import { withTransaction } from '@sika/ledger';
+import { listEmailTemplates, maskEmailForSupport } from '@sika/notifications';
 import { PG_POOL } from '../database/database.module.js';
 import { REDIS_CLIENT } from '../redis/redis.module.js';
 
@@ -169,13 +170,94 @@ export class ControlOpsSysService {
   }
 
   // ---- Step 9: Communications ----
-  async getCommunications() {
-    const [templates, announcements, notifications] = await Promise.all([
+  async getCommunications(actorRoles: string[] = []) {
+    const isSupportOnly =
+      actorRoles.includes('support') &&
+      !actorRoles.includes('ops_admin') &&
+      !actorRoles.includes('super_admin');
+    const isStagingMailboxVisible =
+      (process.env.EMAIL_PROVIDER ?? 'log').trim().toLowerCase() === 'log' ||
+      Boolean(process.env.EMAIL_ALLOWLIST?.trim());
+
+    const [templates, announcements, notifications, bounces, failedRes, mailboxRes] = await Promise.all([
       this.pool.query(`SELECT * FROM sika.communication_templates ORDER BY key ASC, version DESC LIMIT 50`),
       this.pool.query(`SELECT * FROM sika.announcements ORDER BY created_at DESC LIMIT 30`),
-      this.pool.query(`SELECT id, channel, status, created_at FROM sika.notifications ORDER BY created_at DESC LIMIT 50`),
+      this.pool.query(
+        `SELECT id, channel, destination, template, subject, status, attempts, error, mailbox_only, created_at, sent_at
+         FROM sika.notifications
+         ORDER BY created_at DESC LIMIT 100`,
+      ),
+      this.pool.query(`SELECT id, email, reason, provider, bounced_at FROM sika.email_bounces ORDER BY bounced_at DESC LIMIT 50`),
+      this.pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM sika.notifications WHERE status = 'failed'`),
+      isStagingMailboxVisible
+        ? this.pool.query(
+            `SELECT id, destination, template, subject, html_body, text_body, status, mailbox_only, created_at, sent_at
+             FROM sika.notifications
+             WHERE channel = 'email'
+             ORDER BY created_at DESC LIMIT 50`,
+          )
+        : Promise.resolve({ rows: [] }),
     ]);
-    return { templates: templates.rows, announcements: announcements.rows, notifications: notifications.rows };
+
+    const maskedNotifications = notifications.rows.map((row) => ({
+      ...row,
+      destination:
+        isSupportOnly && row.channel === 'email' && typeof row.destination === 'string'
+          ? maskEmailForSupport(row.destination)
+          : row.destination,
+    }));
+
+    return {
+      templates: templates.rows,
+      announcements: announcements.rows,
+      notifications: maskedNotifications,
+      bounces: bounces.rows,
+      failedCount: failedRes.rows[0]?.cnt ?? 0,
+      testMailbox: isStagingMailboxVisible ? mailboxRes.rows : [],
+      testMailboxEnabled: isStagingMailboxVisible,
+      templatePreviews: listEmailTemplates().map((t) => ({
+        key: t.key,
+        isSecurity: t.isSecurity,
+        subject: t.sample.subject,
+        html: t.sample.html,
+        text: t.sample.text,
+      })),
+    };
+  }
+
+  async resendNotification(notificationId: string, staffUserId: string, reason: string, ip?: string) {
+    if (!reason?.trim()) throw new BadRequestException('reason is required');
+    return withTransaction(this.pool, async (client) => {
+      const existing = await client.query<{ id: string; status: string; template: string }>(
+        `SELECT id, status::text AS status, template FROM sika.notifications WHERE id = $1 FOR UPDATE`,
+        [notificationId],
+      );
+      if (existing.rowCount === 0) throw new NotFoundException('Notification not found');
+
+      await client.query(
+        `UPDATE sika.notifications
+         SET status = 'queued'::sika.notify_status,
+             attempts = 0,
+             next_attempt_at = now(),
+             error = NULL
+         WHERE id = $1`,
+        [notificationId],
+      );
+
+      await client.query(
+        `INSERT INTO sika.audit_logs (actor_type, actor_id, action, entity_type, entity_id, before, after, ip)
+         VALUES ('user', $1, 'control.notification_resent', 'notification', $2, $3::jsonb, $4::jsonb, $5::inet)`,
+        [
+          staffUserId,
+          notificationId,
+          JSON.stringify({ status: existing.rows[0]!.status }),
+          JSON.stringify({ status: 'queued', reason: reason.trim() }),
+          ip ?? null,
+        ],
+      );
+
+      return { id: notificationId, status: 'queued' };
+    });
   }
 
   async saveTemplate(

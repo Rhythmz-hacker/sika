@@ -31,6 +31,11 @@ async function bootstrap() {
   await queue.upsertJobScheduler('sweep-callbacks', { every: 60_000 }, { name: 'sweep-callbacks' });
   await queue.upsertJobScheduler('expire-payments', { every: 60_000 }, { name: 'expire-payments' });
   await queue.upsertJobScheduler('deliver-webhooks', { every: 15_000 }, { name: 'deliver-webhooks' });
+  await queue.upsertJobScheduler(
+    'deliver-notifications',
+    { every: 10_000 },
+    { name: 'deliver-notifications' },
+  );
   await queue.upsertJobScheduler('cleanup-expired', { every: 3_600_000 }, { name: 'cleanup-expired' });
   await queue.upsertJobScheduler(
     'release-settlement-holds',
@@ -70,6 +75,8 @@ async function bootstrap() {
           return service.expireTimedOutPayments();
         case 'deliver-webhooks':
           return service.deliverDueWebhooks();
+        case 'deliver-notifications':
+          return service.deliverQueuedNotifications();
         case 'cleanup-expired':
           return service.cleanupExpiredRecords();
         case 'release-settlement-holds':

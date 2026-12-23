@@ -277,7 +277,45 @@ export function ControlProvidersSystemPanel() {
 }
 
 export function ControlStep9Panel({ platformRole }: { platformRole?: string }) {
-  const [comms, setComms] = useState<{ announcements: Array<{ id: string; title: string; body: string; audience: string }> } | null>(null);
+  const [comms, setComms] = useState<{
+    announcements: Array<{ id: string; title: string; body: string; audience: string }>;
+    notifications: Array<{
+      id: string;
+      channel: string;
+      destination: string;
+      template: string;
+      subject: string | null;
+      status: string;
+      attempts: number;
+      error: string | null;
+      mailbox_only: boolean;
+      created_at: string;
+      sent_at: string | null;
+    }>;
+    bounces: Array<{ id: string; email: string; reason: string; provider: string; bounced_at: string }>;
+    failedCount: number;
+    testMailboxEnabled: boolean;
+    testMailbox: Array<{
+      id: string;
+      destination: string;
+      template: string;
+      subject: string | null;
+      html_body: string | null;
+      text_body: string | null;
+      status: string;
+      created_at: string;
+    }>;
+    templatePreviews: Array<{
+      key: string;
+      isSecurity: boolean;
+      subject: string;
+      html: string;
+      text: string;
+    }>;
+  } | null>(null);
+  const [selectedPreview, setSelectedPreview] = useState<string>('verify_email');
+  const [selectedMailboxId, setSelectedMailboxId] = useState<string | null>(null);
+  const [commsSubTab, setCommsSubTab] = useState<'log' | 'mailbox' | 'previews'>('log');
   const [reports, setReports] = useState<{ daily: Array<{ day: string; total_count: number; succeeded_minor: string; fee_minor: string }> } | null>(null);
   const [pricing, setPricing] = useState<{ rules: Array<{ id: string; rail: string; percent_bps: number; fixed_minor: string }> } | null>(null);
   const [settings, setSettings] = useState<{
@@ -304,6 +342,20 @@ export function ControlStep9Panel({ platformRole }: { platformRole?: string }) {
   useEffect(() => {
     void load();
   }, []);
+
+  async function resendEmail(id: string) {
+    const reason = window.prompt('Reason for resending this email:') ?? '';
+    if (!reason.trim()) return;
+    setError(null);
+    const res = await bffFetch(`/api/proxy/control/communications/notifications/${id}/resend`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason.trim() }),
+    });
+    if (res.ok) {
+      setNotice('Notification re-queued for delivery');
+      void load();
+    } else setError((res.data as { message?: string })?.message ?? 'Refused');
+  }
 
   async function decideFlag(id: string, decision: 'approved' | 'rejected') {
     setError(null);
@@ -343,11 +395,218 @@ export function ControlStep9Panel({ platformRole }: { platformRole?: string }) {
         </SikaCard>
       )}
       {comms && (
-        <SikaCard>
-          <h2 className="text-lg font-bold mb-2">Announcements ({comms.announcements.length})</h2>
-          {comms.announcements.map((a) => (
-            <p key={a.id} className="text-xs py-1"><strong>{a.title}</strong> ({a.audience}): {a.body}</p>
-          ))}
+        <SikaCard className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-bold">
+              Communications · Email &amp; Test Mailbox
+              {comms.failedCount > 0 && (
+                <span className="ml-2 px-2 py-0.5 rounded-full text-xs bg-[#B4442B]/15 text-[#B4442B]">
+                  {comms.failedCount} failed
+                </span>
+              )}
+            </h2>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setCommsSubTab('log')}
+                className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold cursor-pointer"
+                style={{
+                  borderColor: '#DDD2BE',
+                  backgroundColor: commsSubTab === 'log' ? '#0F3D2E' : 'transparent',
+                  color: commsSubTab === 'log' ? '#FFFFFF' : '#14201B',
+                }}
+              >
+                Email log ({comms.notifications.length})
+              </button>
+              {comms.testMailboxEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setCommsSubTab('mailbox')}
+                  className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold cursor-pointer"
+                  style={{
+                    borderColor: '#DDD2BE',
+                    backgroundColor: commsSubTab === 'mailbox' ? '#0F3D2E' : 'transparent',
+                    color: commsSubTab === 'mailbox' ? '#FFFFFF' : '#14201B',
+                  }}
+                >
+                  Test mailbox ({comms.testMailbox.length})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setCommsSubTab('previews')}
+                className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold cursor-pointer"
+                style={{
+                  borderColor: '#DDD2BE',
+                  backgroundColor: commsSubTab === 'previews' ? '#0F3D2E' : 'transparent',
+                  color: commsSubTab === 'previews' ? '#FFFFFF' : '#14201B',
+                }}
+              >
+                Template previews ({comms.templatePreviews.length})
+              </button>
+            </div>
+          </div>
+
+          {commsSubTab === 'log' && (
+            <div className="space-y-2">
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b" style={{ borderColor: '#E5DAC6' }}>
+                      <th className="py-2 pr-2">To</th>
+                      <th className="py-2 pr-2">Template</th>
+                      <th className="py-2 pr-2">Status</th>
+                      <th className="py-2 pr-2">Retries</th>
+                      <th className="py-2 pr-2">Time</th>
+                      <th className="py-2">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {comms.notifications.slice(0, 30).map((n) => (
+                      <tr key={n.id} className="border-b" style={{ borderColor: '#F0E7D8' }}>
+                        <td className="py-2 pr-2 font-mono">{n.destination}</td>
+                        <td className="py-2 pr-2">{n.template}</td>
+                        <td className="py-2 pr-2">
+                          <span className="font-semibold">{n.status}</span>
+                          {n.mailbox_only && <span className="ml-1 opacity-65">(mailbox)</span>}
+                          {n.error && <p className="text-[11px] text-[#B4442B]">{n.error}</p>}
+                        </td>
+                        <td className="py-2 pr-2">{n.attempts}</td>
+                        <td className="py-2 pr-2">{new Date(n.created_at).toLocaleString()}</td>
+                        <td className="py-2">
+                          {n.channel === 'email' &&
+                            ['support', 'ops_admin', 'super_admin'].includes(platformRole ?? '') && (
+                              <button
+                                type="button"
+                                onClick={() => resendEmail(n.id)}
+                                className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold cursor-pointer"
+                                style={{ borderColor: '#DDD2BE' }}
+                              >
+                                Resend
+                              </button>
+                            )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {comms.bounces.length > 0 && (
+                <div className="pt-2 border-t" style={{ borderColor: '#E5DAC6' }}>
+                  <p className="text-xs font-bold mb-1">Undeliverable / Bounced ({comms.bounces.length})</p>
+                  {comms.bounces.map((b) => (
+                    <p key={b.id} className="text-xs text-[#B4442B]">
+                      {b.email} · {b.reason} ({b.provider})
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {commsSubTab === 'mailbox' && comms.testMailboxEnabled && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="space-y-2 max-h-96 overflow-y-auto">
+                {comms.testMailbox.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setSelectedMailboxId(m.id)}
+                    className="w-full text-left p-3 rounded-xl border bg-white/80 cursor-pointer"
+                    style={{
+                      borderColor: selectedMailboxId === m.id ? '#0F3D2E' : '#E5DAC6',
+                    }}
+                  >
+                    <p className="text-xs font-bold">{m.subject ?? m.template}</p>
+                    <p className="text-[11px] opacity-75">
+                      To: {m.destination} · {m.template} · {m.status}
+                    </p>
+                  </button>
+                ))}
+                {comms.testMailbox.length === 0 && (
+                  <p className="text-xs opacity-70">No emails in the test mailbox yet.</p>
+                )}
+              </div>
+              <div className="p-3 rounded-xl border bg-white" style={{ borderColor: '#E5DAC6' }}>
+                {(() => {
+                  const active =
+                    comms.testMailbox.find((m) => m.id === selectedMailboxId) ?? comms.testMailbox[0];
+                  if (!active) return <p className="text-xs opacity-70">Select an email to inspect.</p>;
+                  return (
+                    <div className="space-y-2">
+                      <p className="text-xs font-bold">{active.subject ?? active.template}</p>
+                      <p className="text-[11px] opacity-75">To: {active.destination}</p>
+                      {active.html_body ? (
+                        <iframe
+                          title={`Email preview ${active.id}`}
+                          srcDoc={active.html_body}
+                          className="w-full h-80 rounded-lg border"
+                          style={{ borderColor: '#E5DAC6' }}
+                          sandbox="allow-same-origin"
+                        />
+                      ) : (
+                        <pre className="text-xs whitespace-pre-wrap">{active.text_body ?? ''}</pre>
+                      )}
+                      {active.text_body && (
+                        <details className="text-xs">
+                          <summary className="cursor-pointer font-semibold">Plain text</summary>
+                          <pre className="mt-2 whitespace-pre-wrap text-[11px]">{active.text_body}</pre>
+                        </details>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
+          )}
+
+          {commsSubTab === 'previews' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-2 items-center">
+                <label htmlFor="tpl-preview-select" className="text-xs font-semibold">
+                  Template:
+                </label>
+                <select
+                  id="tpl-preview-select"
+                  value={selectedPreview}
+                  onChange={(e) => setSelectedPreview(e.target.value)}
+                  className="min-h-[44px] px-3 rounded-xl border text-xs bg-white"
+                  style={{ borderColor: '#DDD2BE' }}
+                >
+                  {comms.templatePreviews.map((t) => (
+                    <option key={t.key} value={t.key}>
+                      {t.key} {t.isSecurity ? '(Security)' : '(Optional)'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {(() => {
+                const tpl =
+                  comms.templatePreviews.find((t) => t.key === selectedPreview) ??
+                  comms.templatePreviews[0];
+                if (!tpl) return null;
+                return (
+                  <div className="space-y-2">
+                    <p className="text-xs font-bold">Subject: {tpl.subject}</p>
+                    <iframe
+                      title={`Template preview ${tpl.key}`}
+                      srcDoc={tpl.html}
+                      className="w-full h-96 rounded-xl border bg-white"
+                      style={{ borderColor: '#E5DAC6' }}
+                      sandbox="allow-same-origin"
+                    />
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
+          <div className="pt-2 border-t" style={{ borderColor: '#E5DAC6' }}>
+            <h3 className="text-sm font-bold mb-1">Announcements ({comms.announcements.length})</h3>
+            {comms.announcements.map((a) => (
+              <p key={a.id} className="text-xs py-1"><strong>{a.title}</strong> ({a.audience}): {a.body}</p>
+            ))}
+          </div>
         </SikaCard>
       )}
       {settings && (

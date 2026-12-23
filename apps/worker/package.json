@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@sika/ledger": "workspace:*",
+    "@sika/notifications": "workspace:*",
     "@sika/providers": "workspace:*",
     "@sika/shared": "workspace:*",
     "bullmq": "^5.34.3",

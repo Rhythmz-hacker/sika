@@ -2,6 +2,16 @@ import https from 'node:https';
 import type pg from 'pg';
 import { LedgerService, withTransaction } from '@sika/ledger';
 import {
+  createEmailProviderFromEnv,
+  createSmsProviderFromEnv,
+  isEmailAllowedInStaging,
+  isKnownEmailTemplate,
+  renderEmailTemplate,
+  renderSikaEmail,
+  type EmailProvider,
+  type SmsProvider,
+} from '@sika/notifications';
+import {
   PaystackAdapter,
   SandboxAggregatorAdapter,
   type PaymentProviderAdapter,
@@ -825,5 +835,205 @@ export class WorkerService {
         documentIds: res.rows.map((r) => r.id as string),
       };
     });
+  }
+
+  /**
+   * Claims queued email/SMS outbox rows and delivers them via the configured
+   * EmailProvider / SmsProvider with exponential backoff (max 5 attempts) and
+   * staging EMAIL_ALLOWLIST + bounce checks.
+   */
+  async deliverQueuedNotifications(
+    emailProviderOverride?: EmailProvider,
+    smsProviderOverride?: SmsProvider,
+  ): Promise<{ sent: number; mailboxOnly: number; bounced: number; retried: number; failed: number }> {
+    const emailProvider = emailProviderOverride ?? createEmailProviderFromEnv();
+    const smsProvider = smsProviderOverride ?? createSmsProviderFromEnv();
+    const allowlist = process.env.EMAIL_ALLOWLIST?.trim();
+
+    const claimed = await withTransaction(this.appPool, async (client) => {
+      const sel = await client.query<{
+        id: string;
+        channel: string;
+        destination: string;
+        template: string;
+        variables: Record<string, unknown>;
+        subject: string | null;
+        html_body: string | null;
+        text_body: string | null;
+        tags: string[] | null;
+        idempotency_key: string | null;
+        attempts: number;
+        max_attempts: number;
+      }>(
+        `SELECT id, channel::text AS channel, destination, template, variables,
+                subject, html_body, text_body, tags, idempotency_key,
+                attempts, max_attempts
+         FROM sika.notifications
+         WHERE channel IN ('email', 'sms')
+           AND status = 'queued'
+           AND next_attempt_at <= now()
+         ORDER BY created_at ASC
+         LIMIT 25
+         FOR UPDATE SKIP LOCKED`,
+      );
+
+      if (sel.rows.length > 0) {
+        const ids = sel.rows.map((r) => r.id);
+        await client.query(
+          `UPDATE sika.notifications
+           SET attempts = attempts + 1,
+               last_attempt_at = now(),
+               next_attempt_at = now() + interval '5 minutes'
+           WHERE id = ANY($1::uuid[])`,
+          [ids],
+        );
+      }
+
+      return sel.rows.map((r) => ({ ...r, attempts: r.attempts + 1 }));
+    });
+
+    let sent = 0;
+    let mailboxOnly = 0;
+    let bounced = 0;
+    let retried = 0;
+    let failed = 0;
+
+    for (const row of claimed) {
+      if (row.channel === 'sms') {
+        try {
+          const text =
+            row.text_body ??
+            (typeof row.variables?.text === 'string'
+              ? row.variables.text
+              : `Sika notification: ${row.template}`);
+          const res = await smsProvider.send({
+            to: row.destination,
+            text,
+            idempotencyKey: row.idempotency_key ?? row.id,
+          });
+          await this.appPool.query(
+            `UPDATE sika.notifications
+             SET status = 'sent', sent_at = now(), provider_message_id = $2, error = NULL
+             WHERE id = $1`,
+            [row.id, res.messageId],
+          );
+          sent += 1;
+        } catch (err) {
+          const isFinal = row.attempts >= row.max_attempts;
+          const delaySec = Math.pow(2, row.attempts) * 30;
+          await this.appPool.query(
+            `UPDATE sika.notifications
+             SET status = CASE WHEN $2 THEN 'failed'::sika.notify_status ELSE 'queued'::sika.notify_status END,
+                 error = $3,
+                 next_attempt_at = now() + make_interval(secs => $4)
+             WHERE id = $1`,
+            [row.id, isFinal, (err as Error).message.slice(0, 500), delaySec],
+          );
+          if (isFinal) failed += 1;
+          else retried += 1;
+        }
+        continue;
+      }
+
+      // Email delivery path
+      try {
+        const bounceCheck = await this.appPool.query(
+          `SELECT 1 FROM sika.email_bounces WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+          [row.destination],
+        );
+        if ((bounceCheck.rowCount ?? 0) > 0) {
+          await this.appPool.query(
+            `UPDATE sika.notifications
+             SET status = 'bounced'::sika.notify_status,
+                 bounced_at = now(),
+                 error = 'Recipient email previously bounced'
+             WHERE id = $1`,
+            [row.id],
+          );
+          bounced += 1;
+          continue;
+        }
+
+        let subject = row.subject;
+        let html = row.html_body;
+        let text = row.text_body;
+        if (!subject || !html || !text) {
+          if (isKnownEmailTemplate(row.template)) {
+            const rendered = renderEmailTemplate(row.template, row.variables ?? {});
+            subject = rendered.subject;
+            html = rendered.html;
+            text = rendered.text;
+          } else {
+            const rendered = renderSikaEmail({
+              subject: `Sika notification: ${row.template}`,
+              headline: row.template.replace(/_/g, ' '),
+              paragraphs: [JSON.stringify(row.variables ?? {})],
+              isSecurity: true,
+            });
+            subject = rendered.subject;
+            html = rendered.html;
+            text = rendered.text;
+          }
+        }
+
+        if (allowlist && !isEmailAllowedInStaging(row.destination, allowlist)) {
+          await this.appPool.query(
+            `UPDATE sika.notifications
+             SET status = 'sent',
+                 sent_at = now(),
+                 mailbox_only = true,
+                 provider_message_id = $2,
+                 subject = $3,
+                 html_body = $4,
+                 text_body = $5,
+                 error = NULL
+             WHERE id = $1`,
+            [row.id, `staging_mailbox_${row.id}`, subject, html, text],
+          );
+          mailboxOnly += 1;
+          continue;
+        }
+
+        const res = await emailProvider.send({
+          to: row.destination,
+          subject,
+          html,
+          text,
+          tags: row.tags ?? [row.template],
+          idempotencyKey: row.idempotency_key ?? row.id,
+        });
+
+        await this.appPool.query(
+          `UPDATE sika.notifications
+           SET status = 'sent',
+               sent_at = now(),
+               mailbox_only = $2,
+               provider_message_id = $3,
+               subject = $4,
+               html_body = $5,
+               text_body = $6,
+               error = NULL
+           WHERE id = $1`,
+          [row.id, Boolean(res.mailboxOnly), res.messageId, subject, html, text],
+        );
+        if (res.mailboxOnly) mailboxOnly += 1;
+        else sent += 1;
+      } catch (err) {
+        const isFinal = row.attempts >= row.max_attempts;
+        const delaySec = Math.pow(2, row.attempts) * 30;
+        await this.appPool.query(
+          `UPDATE sika.notifications
+           SET status = CASE WHEN $2 THEN 'failed'::sika.notify_status ELSE 'queued'::sika.notify_status END,
+               error = $3,
+               next_attempt_at = now() + make_interval(secs => $4)
+           WHERE id = $1`,
+          [row.id, isFinal, (err as Error).message.slice(0, 500), delaySec],
+        );
+        if (isFinal) failed += 1;
+        else retried += 1;
+      }
+    }
+
+    return { sent, mailboxOnly, bounced, retried, failed };
   }
 }

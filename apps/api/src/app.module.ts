@@ -7,6 +7,7 @@ import { DeveloperModule } from './developer/developer.module.js';
 import { RequestIdMiddleware } from './developer/request-id.middleware.js';
 import { HealthController, SchemaReadinessMiddleware } from './health.controller.js';
 import { LedgerModule } from './ledger/ledger.module.js';
+import { NotificationsModule } from './notifications/notifications.module.js';
 import { OpsModule } from './ops/ops.module.js';
 import { OrganizationsModule } from './organizations/organizations.module.js';
 import { PaymentsModule } from './payments/payments.module.js';
@@ -19,6 +20,7 @@ import { WalletModule } from './wallet/wallet.module.js';
     DatabaseModule,
     RedisModule,
     LedgerModule,
+    NotificationsModule,
     StorageModule,
     AuthModule,
     ConsoleModule,

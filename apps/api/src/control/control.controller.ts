@@ -507,8 +507,19 @@ export class ControlController {
   // ---- Step 9: Communications, Reports, Pricing, Settings ----
   @Get('communications')
   @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
-  getCommunications() {
-    return this.opsSys.getCommunications();
+  getCommunications(@CurrentUser() user: AuthenticatedUser) {
+    return this.opsSys.getCommunications(user.platformRoles ?? [user.platformRole]);
+  }
+
+  @Post('communications/notifications/:id/resend')
+  @RequirePlatformRoles('support', 'ops_admin', 'super_admin')
+  resendNotification(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id') id: string,
+    @Body() body: { reason: string },
+    @Req() req: Request,
+  ) {
+    return this.opsSys.resendNotification(id, user.userId, body.reason, req.ip);
   }
 
   @Post('communications/templates')

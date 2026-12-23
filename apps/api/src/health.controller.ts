@@ -11,6 +11,7 @@ import {
 import type { NextFunction, Request, Response } from 'express';
 import type pg from 'pg';
 import { Redis } from 'ioredis';
+import { getEmailHealthStatus } from '@sika/notifications';
 import { PG_POOL } from './database/database.module.js';
 import { SIKA_OPENAPI_SPEC } from './openapi.js';
 import { REDIS_CLIENT } from './redis/redis.module.js';
@@ -120,7 +121,13 @@ export class HealthController {
       });
     }
 
-    return { status: 'ok', db: 'up', redis: 'up', migrations: 'up' };
+    return {
+      status: 'ok',
+      db: 'up',
+      redis: 'up',
+      migrations: 'up',
+      email: getEmailHealthStatus(),
+    };
   }
 
   @Get('v1/openapi.json')
