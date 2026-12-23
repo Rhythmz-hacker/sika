@@ -33,6 +33,7 @@ const csp = [
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  output: 'standalone',
   transpilePackages: ['@sika/ui', '@sika/shared'],
   async headers() {
     return [

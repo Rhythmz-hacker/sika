@@ -1,0 +1,140 @@
+name: Deploy dev
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  changes:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      api: ${{ steps.filter.outputs.api }}
+      worker: ${{ steps.filter.outputs.worker }}
+      web: ${{ steps.filter.outputs.web }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            api:
+              - 'apps/api/**'
+              - 'packages/**'
+              - 'migrations/**'
+              - 'scripts/migrate.mjs'
+              - 'pnpm-lock.yaml'
+              - 'infra/coolify/Dockerfile.api'
+            worker:
+              - 'apps/worker/**'
+              - 'packages/**'
+              - 'pnpm-lock.yaml'
+              - 'infra/coolify/Dockerfile.worker'
+            web:
+              - 'apps/web/**'
+              - 'packages/**'
+              - 'pnpm-lock.yaml'
+              - 'infra/coolify/Dockerfile.web'
+      - id: matrix
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo 'matrix=["api","worker","web"]' >> "$GITHUB_OUTPUT"
+          else
+            LIST=$(node -e '
+              const out = [];
+              if ("${{ steps.filter.outputs.api }}" === "true") out.push("api");
+              if ("${{ steps.filter.outputs.worker }}" === "true") out.push("worker");
+              if ("${{ steps.filter.outputs.web }}" === "true") out.push("web");
+              console.log(JSON.stringify(out));
+            ')
+            echo "matrix=$LIST" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: [test, changes]
+    if: needs.changes.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJson(needs.changes.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: sha
+        run: echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push ghcr.io/rhythmz-hacker/sika-${{ matrix.app }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/coolify/Dockerfile.${{ matrix.app }}
+          platforms: linux/amd64
+          push: true
+          provenance: true
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+          tags: |
+            ghcr.io/rhythmz-hacker/sika-${{ matrix.app }}:dev
+            ghcr.io/rhythmz-hacker/sika-${{ matrix.app }}:sha-${{ steps.sha.outputs.short }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            GIT_SHA=${{ steps.sha.outputs.short }}
+            NEXT_PUBLIC_API_URL=${{ vars.NEXT_PUBLIC_API_URL }}
+            NEXT_PUBLIC_APP_URL=${{ vars.NEXT_PUBLIC_APP_URL }}
+
+  deploy:
+    needs: [build, changes]
+    if: needs.changes.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Deploy updated images to Coolify
+        env:
+          COOLIFY_URL: ${{ secrets.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_UUID_API: ${{ secrets.COOLIFY_UUID_API }}
+          COOLIFY_UUID_WORKER: ${{ secrets.COOLIFY_UUID_WORKER }}
+          COOLIFY_UUID_WEB: ${{ secrets.COOLIFY_UUID_WEB }}
+          COOLIFY_UUID_MIGRATE: ${{ secrets.COOLIFY_UUID_MIGRATE }}
+          API_HEALTH_URL: ${{ vars.API_HEALTH_URL }}
+          WEB_VERSION_URL: ${{ vars.WEB_VERSION_URL }}
+          DEPLOY_API: ${{ github.event_name == 'workflow_dispatch' && 'true' || needs.changes.outputs.api }}
+          DEPLOY_MIGRATE: ${{ github.event_name == 'workflow_dispatch' && 'true' || needs.changes.outputs.api }}
+          DEPLOY_WORKER: ${{ github.event_name == 'workflow_dispatch' && 'true' || needs.changes.outputs.worker }}
+          DEPLOY_WEB: ${{ github.event_name == 'workflow_dispatch' && 'true' || needs.changes.outputs.web }}
+        run: |
+          if [ -z "$COOLIFY_URL" ] || [ -z "$COOLIFY_TOKEN" ]; then
+            echo "COOLIFY_URL or COOLIFY_TOKEN not configured; skipping Coolify deploy."
+            exit 0
+          fi
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          export IMAGE_TAG="sha-${SHORT_SHA}"
+          export EXPECTED_VERSION="${SHORT_SHA}"
+          node scripts/coolify-deploy.mjs

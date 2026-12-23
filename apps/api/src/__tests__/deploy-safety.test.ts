@@ -81,11 +81,16 @@ describe('Production config safety & /health', () => {
     } as never;
 
     const okCtrl = new HealthController(healthyPool, healthyRedis);
-    await expect(okCtrl.check()).resolves.toEqual({
+    await expect(okCtrl.check()).resolves.toMatchObject({
       status: 'ok',
+      version: expect.any(String),
       db: 'up',
       redis: 'up',
       migrations: 'up',
+      email: expect.objectContaining({
+        provider: expect.any(String),
+        configured: expect.any(Boolean),
+      }),
     });
 
     const dbDownCtrl = new HealthController(failingPool, healthyRedis);

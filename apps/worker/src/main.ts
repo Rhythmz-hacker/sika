@@ -96,12 +96,23 @@ async function bootstrap() {
     { connection: connection as never },
   );
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log('Worker received shutdown signal; finishing active job (max 20s)...');
+    const forceTimer = setTimeout(() => {
+      console.error('Worker graceful shutdown timed out after 20s; forcing exit.');
+      process.exit(1);
+    }, 20_000);
+    forceTimer.unref();
+
     await worker.close();
     await queue.close();
     await connection.quit();
     await appPool.end();
     if (migrationPool) await migrationPool.end();
+    clearTimeout(forceTimer);
     process.exit(0);
   };
 

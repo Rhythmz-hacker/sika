@@ -123,6 +123,7 @@ export class HealthController {
 
     return {
       status: 'ok',
+      version: process.env.APP_VERSION ?? 'dev',
       db: 'up',
       redis: 'up',
       migrations: 'up',

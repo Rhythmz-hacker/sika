@@ -1,16 +1,16 @@
 # syntax=docker/dockerfile:1
 
-FROM node:20-slim AS base
+FROM node:22-alpine AS base
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 RUN corepack enable && corepack prepare pnpm@9.15.4 --activate
 WORKDIR /app
 
 # -----------------------------------------------------------------------------
-# Stage 1: Install dependencies & build workspace
+# Stage 1: deps (cached via BuildKit pnpm store mount)
 # -----------------------------------------------------------------------------
-FROM base AS builder
-RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
+FROM base AS deps
+RUN apk add --no-cache python3 make g++
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/shared/package.json ./packages/shared/
@@ -19,8 +19,13 @@ COPY packages/notifications/package.json ./packages/notifications/
 COPY packages/providers/package.json ./packages/providers/
 COPY apps/api/package.json ./apps/api/
 
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+  pnpm install --frozen-lockfile --filter @sika/api...
 
+# -----------------------------------------------------------------------------
+# Stage 2: build
+# -----------------------------------------------------------------------------
+FROM deps AS build
 COPY packages/shared ./packages/shared
 COPY packages/ledger ./packages/ledger
 COPY packages/notifications ./packages/notifications
@@ -29,32 +34,29 @@ COPY apps/api ./apps/api
 COPY migrations ./migrations
 COPY scripts ./scripts
 
-RUN pnpm --filter @sika/shared build \
- && pnpm --filter @sika/ledger build \
- && pnpm --filter @sika/notifications build \
- && pnpm --filter @sika/providers build \
- && pnpm --filter @sika/api build \
- && pnpm --filter @sika/api --prod deploy /app/deploy
+RUN pnpm --filter @sika/api... build \
+ && pnpm --filter @sika/api --prod deploy /out
 
 # -----------------------------------------------------------------------------
-# Stage 2: Minimal non-root production runtime
+# Stage 3: run (non-root, production only; also used by sika-migrate)
 # -----------------------------------------------------------------------------
-FROM node:20-slim AS runner
+FROM node:22-alpine AS run
+ARG GIT_SHA=dev
 ENV NODE_ENV=production
 ENV PORT=4000
+ENV APP_VERSION=$GIT_SHA
 WORKDIR /app
 
-RUN groupadd --gid 1001 sika \
- && useradd --uid 1001 --gid sika --shell /bin/false --create-home sika
+RUN addgroup -g 1001 -S sika && adduser -S -u 1001 -G sika sika
 
-COPY --from=builder --chown=sika:sika /app/deploy ./
-COPY --from=builder --chown=sika:sika /app/migrations ./migrations
-COPY --from=builder --chown=sika:sika /app/scripts ./scripts
+COPY --from=build --chown=sika:sika /out ./
+COPY --from=build --chown=sika:sika /app/migrations ./migrations
+COPY --from=build --chown=sika:sika /app/scripts ./scripts
 
 USER sika
 EXPOSE 4000
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 4000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD wget -qO- "http://127.0.0.1:${PORT:-4000}/health" >/dev/null || exit 1
 
 CMD ["node", "dist/main.js"]
