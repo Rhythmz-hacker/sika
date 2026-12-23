@@ -25,8 +25,10 @@ COPY packages/providers ./packages/providers
 COPY packages/ui ./packages/ui
 COPY apps/web ./apps/web
 
-ARG NEXT_PUBLIC_API_URL=https://api-sika.4.245.16.85.sslip.io
+ARG NEXT_PUBLIC_API_URL
+ARG NEXT_PUBLIC_APP_URL
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
+ENV NEXT_PUBLIC_APP_URL=$NEXT_PUBLIC_APP_URL
 
 RUN pnpm --filter @sika/shared build \
  && pnpm --filter @sika/providers build \

@@ -79,7 +79,7 @@ export default function DeveloperPortalPage() {
               aria-label="Create payment curl example"
               className="p-4 rounded-xl text-xs font-mono overflow-x-auto"
               style={{ backgroundColor: '#14201B', color: '#F3EBDD' }}
-            >{`curl -X POST https://api.sika.gh/v1/payments \\
+            >{`curl -X POST ${process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000'}/v1/payments \\
   -H "Authorization: Bearer sk_test_your_key" \\
   -H "Idempotency-Key: order-9481" \\
   -H "Content-Type: application/json" \\

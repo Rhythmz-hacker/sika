@@ -95,11 +95,12 @@ jobs:
       - name: Trigger Coolify dev deployment
         env:
           COOLIFY_DEPLOY_TOKEN: ${{ secrets.COOLIFY_DEPLOY_TOKEN }}
+          COOLIFY_DEPLOY_URL: ${{ secrets.COOLIFY_DEPLOY_URL }}
         run: |
-          if [ -z "$COOLIFY_DEPLOY_TOKEN" ]; then
-            echo "COOLIFY_DEPLOY_TOKEN not set; skipping Coolify dev auto-deploy."
+          if [ -z "$COOLIFY_DEPLOY_TOKEN" ] || [ -z "$COOLIFY_DEPLOY_URL" ]; then
+            echo "COOLIFY_DEPLOY_TOKEN or COOLIFY_DEPLOY_URL not set; skipping Coolify dev auto-deploy."
             exit 0
           fi
-          curl -fsS -X POST "https://coolify-sika.4.245.16.85.sslip.io/api/v1/deploy?uuid=va22mkcjfgj0shxjkvlgvq3q&force=false" \
+          curl -fsS -X POST "${COOLIFY_DEPLOY_URL}" \
             -H "Authorization: Bearer ${COOLIFY_DEPLOY_TOKEN}" \
             -H "Accept: application/json"

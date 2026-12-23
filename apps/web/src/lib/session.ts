@@ -10,6 +10,7 @@ export const CSRF_COOKIE = 'sika_csrf';
 export const DEVICE_COOKIE = 'sika_device';
 
 const IS_PROD = process.env.NODE_ENV === 'production';
+const COOKIE_DOMAIN = process.env.COOKIE_DOMAIN?.trim() || undefined;
 
 const inflightRefreshes = new Map<
   string,
@@ -52,12 +53,14 @@ export function setSessionCookies(
   res: NextResponse,
   tokens: { accessToken: string; refreshToken: string },
 ) {
+  const domainOpt = COOKIE_DOMAIN ? { domain: COOKIE_DOMAIN } : {};
   res.cookies.set(ACCESS_COOKIE, tokens.accessToken, {
     httpOnly: true,
     secure: IS_PROD,
     sameSite: 'strict',
     path: '/',
     maxAge: 15 * 60,
+    ...domainOpt,
   });
   res.cookies.set(REFRESH_COOKIE, tokens.refreshToken, {
     httpOnly: true,
@@ -65,6 +68,7 @@ export function setSessionCookies(
     sameSite: 'strict',
     path: '/',
     maxAge: 30 * 24 * 60 * 60,
+    ...domainOpt,
   });
   const csrfToken = randomBytes(24).toString('hex');
   res.cookies.set(CSRF_COOKIE, csrfToken, {
@@ -73,13 +77,15 @@ export function setSessionCookies(
     sameSite: 'strict',
     path: '/',
     maxAge: 30 * 24 * 60 * 60,
+    ...domainOpt,
   });
   return csrfToken;
 }
 
 export function clearSessionCookies(res: NextResponse) {
-  res.cookies.delete(ACCESS_COOKIE);
-  res.cookies.delete(REFRESH_COOKIE);
+  const domainOpt = COOKIE_DOMAIN ? { domain: COOKIE_DOMAIN } : {};
+  res.cookies.delete({ name: ACCESS_COOKIE, path: '/', ...domainOpt });
+  res.cookies.delete({ name: REFRESH_COOKIE, path: '/', ...domainOpt });
 }
 
 export function getOrCreateDeviceFingerprint(req: NextRequest): { fp: string; isNew: boolean } {
@@ -95,7 +101,7 @@ export function verifyCsrf(req: NextRequest): boolean {
   }
 
   const origin = req.headers.get('origin');
-  const host = req.headers.get('host');
+  const host = req.headers.get('x-forwarded-host') ?? req.headers.get('host');
   if (origin && host) {
     try {
       const originHost = new URL(origin).host;

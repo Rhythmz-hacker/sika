@@ -2,10 +2,12 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module.js';
 import { loadConfig } from './config.js';
+import { createCorsOptions } from './cors.js';
 
 async function bootstrap() {
   const config = loadConfig();
   const app = await NestFactory.create(AppModule, { rawBody: true });
+  app.enableCors(createCorsOptions(config.corsAllowedOrigins));
   const http = app.getHttpAdapter().getInstance();
   http.disable('x-powered-by');
   http.set('trust proxy', 1);

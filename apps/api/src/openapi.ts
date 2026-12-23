@@ -6,7 +6,16 @@ export const SIKA_OPENAPI_SPEC = {
     description:
       'Ghana-first payment aggregation API for MTN MoMo, Telecel Cash, AT Money, and tokenized cards. All monetary amounts are integer pesewas (BIGINT).',
   },
-  servers: [{ url: 'https://api.sika.gh', description: 'Production' }],
+  servers: [
+    {
+      url: (
+        process.env.PROVIDER_CALLBACK_BASE_URL ??
+        process.env.NEXT_PUBLIC_API_URL ??
+        'http://localhost:4000'
+      ).replace(/\/+$/, ''),
+      description: 'API Server',
+    },
+  ],
   paths: {
     '/v1/payments': {
       post: {

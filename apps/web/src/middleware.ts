@@ -76,12 +76,15 @@ export async function middleware(req: NextRequest) {
           const res = NextResponse.next();
           res.headers.set('Cache-Control', 'no-store, private');
           const isProd = process.env.NODE_ENV === 'production';
+          const cookieDomain = process.env.COOKIE_DOMAIN?.trim() || undefined;
+          const domainOpt = cookieDomain ? { domain: cookieDomain } : {};
           res.cookies.set(ACCESS_COOKIE, rotated.accessToken, {
             httpOnly: true,
             secure: isProd,
             sameSite: 'strict',
             path: '/',
             maxAge: 15 * 60,
+            ...domainOpt,
           });
           res.cookies.set(REFRESH_COOKIE, rotated.refreshToken, {
             httpOnly: true,
@@ -89,6 +92,7 @@ export async function middleware(req: NextRequest) {
             sameSite: 'strict',
             path: '/',
             maxAge: 30 * 24 * 60 * 60,
+            ...domainOpt,
           });
           return res;
         }

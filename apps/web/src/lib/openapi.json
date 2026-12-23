@@ -7,7 +7,7 @@
   },
   "servers": [
     {
-      "url": "https://api.sika.gh",
+      "url": "/v1",
       "description": "Production"
     }
   ],

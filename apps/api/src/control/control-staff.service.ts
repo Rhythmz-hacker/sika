@@ -251,9 +251,16 @@ export class ControlStaffService {
     });
 
     const showLink = process.env.STAGING_INVITE_LINK_VISIBLE === 'true';
+    const appBaseUrl = (process.env.APP_BASE_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
     return {
       ...result,
-      ...(showLink ? { inviteLink: `/control/invite?token=${rawToken}`, inviteToken: rawToken } : {}),
+      ...(showLink
+        ? {
+            inviteLink: `/control/invite?token=${rawToken}`,
+            inviteUrl: `${appBaseUrl}/control/invite?token=${rawToken}`,
+            inviteToken: rawToken,
+          }
+        : {}),
     };
   }
 
@@ -499,9 +506,16 @@ export class ControlStaffService {
     });
 
     const showLink = process.env.STAGING_INVITE_LINK_VISIBLE === 'true';
+    const appBaseUrl = (process.env.APP_BASE_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
     return {
       ...out,
-      ...(showLink ? { inviteLink: `/control/invite?token=${rawToken}`, inviteToken: rawToken } : {}),
+      ...(showLink
+        ? {
+            inviteLink: `/control/invite?token=${rawToken}`,
+            inviteUrl: `${appBaseUrl}/control/invite?token=${rawToken}`,
+            inviteToken: rawToken,
+          }
+        : {}),
     };
   }
 

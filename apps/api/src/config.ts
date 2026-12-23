@@ -16,6 +16,18 @@ export interface AppConfig {
   sandboxCallbackSecret: string;
   paystackSecretKey: string;
   financialRecordRetentionYears: number;
+  appBaseUrl: string;
+  corsAllowedOrigins: string[];
+  cookieDomain?: string;
+  providerCallbackBaseUrl: string;
+}
+
+function parseOrigins(raw: string | undefined, fallback: string[]): string[] {
+  if (!raw || !raw.trim()) return fallback;
+  return raw
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
 }
 
 const DEV_DEFAULTS = new Set([
@@ -85,6 +97,16 @@ export function loadConfig(): AppConfig {
       sandboxCallbackSecret: process.env.SANDBOX_CALLBACK_SECRET ?? '',
       paystackSecretKey: process.env.PAYSTACK_SECRET_KEY ?? '',
       financialRecordRetentionYears: Number(process.env.FINANCIAL_RECORD_RETENTION_YEARS ?? 7),
+      appBaseUrl: (process.env.APP_BASE_URL ?? 'http://localhost:3000').trim().replace(/\/+$/, ''),
+      corsAllowedOrigins: parseOrigins(process.env.CORS_ALLOWED_ORIGINS, []),
+      cookieDomain: process.env.COOKIE_DOMAIN?.trim() || undefined,
+      providerCallbackBaseUrl: (
+        process.env.PROVIDER_CALLBACK_BASE_URL ??
+        process.env.API_BASE_URL ??
+        'http://localhost:4000'
+      )
+        .trim()
+        .replace(/\/+$/, ''),
     };
   }
 
@@ -113,5 +135,18 @@ export function loadConfig(): AppConfig {
       process.env.SANDBOX_CALLBACK_SECRET ?? 'sika-dev-sandbox-callback-secret',
     paystackSecretKey: process.env.PAYSTACK_SECRET_KEY ?? '',
     financialRecordRetentionYears: Number(process.env.FINANCIAL_RECORD_RETENTION_YEARS ?? 7),
+    appBaseUrl: (process.env.APP_BASE_URL ?? 'http://localhost:3000').trim().replace(/\/+$/, ''),
+    corsAllowedOrigins: parseOrigins(process.env.CORS_ALLOWED_ORIGINS, [
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+    ]),
+    cookieDomain: process.env.COOKIE_DOMAIN?.trim() || undefined,
+    providerCallbackBaseUrl: (
+      process.env.PROVIDER_CALLBACK_BASE_URL ??
+      process.env.API_BASE_URL ??
+      'http://localhost:4000'
+    )
+      .trim()
+      .replace(/\/+$/, ''),
   };
 }
