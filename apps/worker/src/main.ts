@@ -10,6 +10,9 @@ import {
 } from './worker.service.js';
 
 const QUEUE_NAME = 'sika-jobs';
+const WORKER_HEARTBEAT_KEY = 'sika:worker:heartbeat';
+const WORKER_HEARTBEAT_INTERVAL_MS = 30_000;
+const WORKER_HEARTBEAT_TTL_SECONDS = 90;
 
 async function bootstrap() {
   const databaseUrl =
@@ -27,6 +30,24 @@ async function bootstrap() {
 
   const service = new WorkerService(appPool, migrationPool, encryptionKeyHex);
   const queue = new Queue(QUEUE_NAME, { connection: connection as never });
+
+  const writeHeartbeat = async () => {
+    try {
+      await connection.set(
+        WORKER_HEARTBEAT_KEY,
+        String(Date.now()),
+        'EX',
+        WORKER_HEARTBEAT_TTL_SECONDS,
+      );
+    } catch (err) {
+      console.error('Worker heartbeat failed:', err);
+    }
+  };
+  await writeHeartbeat();
+  const heartbeatTimer = setInterval(() => {
+    void writeHeartbeat();
+  }, WORKER_HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer.unref();
 
   await queue.upsertJobScheduler('sweep-callbacks', { every: 60_000 }, { name: 'sweep-callbacks' });
   await queue.upsertJobScheduler('expire-payments', { every: 60_000 }, { name: 'expire-payments' });
@@ -107,6 +128,7 @@ async function bootstrap() {
     }, 20_000);
     forceTimer.unref();
 
+    clearInterval(heartbeatTimer);
     await worker.close();
     await queue.close();
     await connection.quit();

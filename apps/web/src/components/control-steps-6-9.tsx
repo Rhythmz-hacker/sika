@@ -214,18 +214,33 @@ export function ControlProvidersSystemPanel() {
     routingRules: Array<{ id: string; rail: string; provider_code: string; priority: number; active: boolean }>;
     incidents: Array<{ id: string; provider_code: string; title: string; status: string }>;
   } | null>(null);
-  const [sys, setSys] = useState<{ services: { api: string; postgres: string; redis: string }; queues: { pending: number; gave_up: number } } | null>(null);
+  const [sys, setSys] = useState<{
+    services: { api: string; postgres: string; redis: string };
+    worker?: { status: string; heartbeatAgeSeconds: number | null; lastHeartbeatAt: string | null };
+    queues: { pending: number; gave_up: number };
+  } | null>(null);
+  const [healthDetails, setHealthDetails] = useState<{
+    status: string;
+    version: string;
+    db: string;
+    redis: string;
+    migrations: string;
+    email: { provider: string; configured: boolean; fromConfigured: boolean };
+    worker: { status: string; heartbeatAgeSeconds: number | null; lastHeartbeatAt: string | null };
+  } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function load() {
-    const [pRes, sRes] = await Promise.all([
+    const [pRes, sRes, hRes] = await Promise.all([
       bffFetch<NonNullable<typeof prov>>('/api/proxy/control/providers'),
       bffFetch<NonNullable<typeof sys>>('/api/proxy/control/system'),
+      bffFetch<NonNullable<typeof healthDetails>>('/api/proxy/health/details'),
     ]);
     if (pRes.ok) setProv(pRes.data);
     else setError((pRes.data as { message?: string })?.message ?? 'Access denied');
     if (sRes.ok) setSys(sRes.data);
+    if (hRes.ok) setHealthDetails(hRes.data);
   }
 
   useEffect(() => {
@@ -249,12 +264,30 @@ export function ControlProvidersSystemPanel() {
       <h1 className="text-2xl font-bold">Providers, Routing &amp; System Health</h1>
       {notice && <div className="p-3 rounded-xl text-sm bg-[#0F3D2E]/10 text-[#0F3D2E]">{notice}</div>}
       {error && <div role="alert" className="p-3 rounded-xl text-sm bg-[#B4442B]/10 text-[#B4442B]">{error}</div>}
-      {sys && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <SikaCard><p className="text-xs opacity-70">API</p><p className="text-xl font-bold">{sys.services.api}</p></SikaCard>
-          <SikaCard><p className="text-xs opacity-70">Postgres</p><p className="text-xl font-bold">{sys.services.postgres}</p></SikaCard>
-          <SikaCard><p className="text-xs opacity-70">Redis</p><p className="text-xl font-bold">{sys.services.redis}</p></SikaCard>
-          <SikaCard><p className="text-xs opacity-70">Webhooks Pending</p><p className="text-xl font-bold">{sys.queues.pending}</p></SikaCard>
+      {(sys || healthDetails) && (
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <SikaCard>
+            <p className="text-xs opacity-70">API</p>
+            <p className="text-xl font-bold">{healthDetails?.status ?? sys?.services.api ?? '—'}</p>
+            {healthDetails?.version && <p className="text-[11px] font-mono opacity-65">{healthDetails.version}</p>}
+          </SikaCard>
+          <SikaCard><p className="text-xs opacity-70">Postgres</p><p className="text-xl font-bold">{healthDetails?.db ?? sys?.services.postgres ?? '—'}</p></SikaCard>
+          <SikaCard><p className="text-xs opacity-70">Redis</p><p className="text-xl font-bold">{healthDetails?.redis ?? sys?.services.redis ?? '—'}</p></SikaCard>
+          <SikaCard><p className="text-xs opacity-70">Migrations</p><p className="text-xl font-bold">{healthDetails?.migrations ?? '—'}</p></SikaCard>
+          <SikaCard>
+            <p className="text-xs opacity-70">Worker Heartbeat</p>
+            <p className="text-xl font-bold">{healthDetails?.worker.status ?? sys?.worker?.status ?? '—'}</p>
+            <p className="text-[11px] opacity-65">
+              {(healthDetails?.worker.heartbeatAgeSeconds ?? sys?.worker?.heartbeatAgeSeconds) != null
+                ? `${healthDetails?.worker.heartbeatAgeSeconds ?? sys?.worker?.heartbeatAgeSeconds}s ago`
+                : 'No heartbeat'}
+            </p>
+          </SikaCard>
+          <SikaCard>
+            <p className="text-xs opacity-70">Email / Webhooks</p>
+            <p className="text-sm font-bold">{healthDetails?.email.provider ?? 'log'} ({healthDetails?.email.configured ? 'ready' : 'unconfigured'})</p>
+            <p className="text-[11px] opacity-65">Pending webhooks: {sys?.queues.pending ?? 0}</p>
+          </SikaCard>
         </div>
       )}
       {prov && (

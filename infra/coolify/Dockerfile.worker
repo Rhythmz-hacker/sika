@@ -54,4 +54,7 @@ COPY --from=build --chown=sika:sika /app/scripts ./scripts
 
 USER sika
 
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
+  CMD node -e "import('ioredis').then(async ({Redis}) => { const r = new Redis(process.env.REDIS_URL || 'redis://localhost:6379'); const v = await r.get('sika:worker:heartbeat'); await r.quit(); const age = v ? Date.now() - Number(v) : Infinity; process.exit(age <= 90000 ? 0 : 1); }).catch(() => process.exit(1))"
+
 CMD ["node", "dist/main.js"]

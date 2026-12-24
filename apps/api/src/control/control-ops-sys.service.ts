@@ -140,11 +140,19 @@ export class ControlOpsSysService {
     } catch {
       dbUp = false;
     }
+    let workerHeartbeatRaw: string | null = null;
     try {
       redisUp = (await this.redis.ping()) === 'PONG';
+      if (redisUp) {
+        workerHeartbeatRaw = await this.redis.get('sika:worker:heartbeat');
+      }
     } catch {
       redisUp = false;
     }
+    const hbMs = workerHeartbeatRaw ? Number(workerHeartbeatRaw) : NaN;
+    const heartbeatAgeSeconds = Number.isFinite(hbMs)
+      ? Math.max(0, Math.floor((Date.now() - hbMs) / 1000))
+      : null;
 
     const [webhooks, settlements, pools, settings] = await Promise.all([
       this.pool.query(
@@ -160,6 +168,11 @@ export class ControlOpsSysService {
 
     return {
       services: { api: 'up', postgres: dbUp ? 'up' : 'down', redis: redisUp ? 'up' : 'down' },
+      worker: {
+        status: heartbeatAgeSeconds !== null && heartbeatAgeSeconds <= 90 ? 'up' : 'stale',
+        heartbeatAgeSeconds,
+        lastHeartbeatAt: Number.isFinite(hbMs) ? new Date(hbMs).toISOString() : null,
+      },
       queues: webhooks.rows[0] ?? { pending: 0, gave_up: 0 },
       scheduledJobs: {
         lastSettlementRun: settlements.rows[0]?.last_run ?? null,

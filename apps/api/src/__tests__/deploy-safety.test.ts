@@ -68,7 +68,14 @@ describe('Production config safety & /health', () => {
         return { rows: [{ '?column?': 1 }] };
       },
     } as never;
-    const healthyRedis = { ping: async () => 'PONG' } as never;
+    const healthyRedis = {
+      ping: async () => 'PONG',
+      get: async () => String(Date.now()),
+    } as never;
+    const staleRedis = {
+      ping: async () => 'PONG',
+      get: async () => null,
+    } as never;
     const failingPool = {
       query: async () => {
         throw new Error('PG down');
@@ -78,10 +85,16 @@ describe('Production config safety & /health', () => {
       ping: async () => {
         throw new Error('Redis down');
       },
+      get: async () => null,
     } as never;
 
     const okCtrl = new HealthController(healthyPool, healthyRedis);
-    await expect(okCtrl.check()).resolves.toMatchObject({
+    await expect(okCtrl.check()).resolves.toEqual({
+      status: 'ok',
+      version: expect.any(String),
+    });
+
+    await expect(okCtrl.details()).resolves.toMatchObject({
       status: 'ok',
       version: expect.any(String),
       db: 'up',
@@ -90,6 +103,18 @@ describe('Production config safety & /health', () => {
       email: expect.objectContaining({
         provider: expect.any(String),
         configured: expect.any(Boolean),
+      }),
+      worker: expect.objectContaining({
+        status: 'up',
+        heartbeatAgeSeconds: expect.any(Number),
+      }),
+    });
+
+    const staleCtrl = new HealthController(healthyPool, staleRedis);
+    await expect(staleCtrl.details()).resolves.toMatchObject({
+      worker: expect.objectContaining({
+        status: 'stale',
+        heartbeatAgeSeconds: null,
       }),
     });
 

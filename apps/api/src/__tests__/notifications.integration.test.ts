@@ -205,10 +205,43 @@ describe('Email notifications & safety (integration)', () => {
     expect(bounceRow.rowCount).toBe(1);
   });
 
-  it('exposes email configuration status on /health without secrets', async () => {
-    const res = await request(app.getHttpServer()).get('/health').expect(200);
-    expect(res.body.email).toBeDefined();
-    expect(typeof res.body.email.provider).toBe('string');
-    expect(typeof res.body.email.configured).toBe('boolean');
+  it('returns only { status, version } on public /health and exposes email/worker on staff-only /health/details', async () => {
+    const pubRes = await request(app.getHttpServer()).get('/health').expect(200);
+    expect(Object.keys(pubRes.body).sort()).toEqual(['status', 'version']);
+
+    await request(app.getHttpServer()).get('/health/details').expect(401);
+
+    // Register a user and check 403 without ops_admin+, then 200 with ops_admin
+    const ts = Date.now();
+    const reg = await request(app.getHttpServer())
+      .post('/v1/auth/register')
+      .send({ fullName: 'Health Staff', email: `hstaff-${ts}@sika.gh`, password: 'Password123!' })
+      .expect(201);
+    const token = reg.body.tokens.accessToken as string;
+
+    await request(app.getHttpServer())
+      .get('/health/details')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(403);
+
+    await pool.query(
+      `UPDATE sika.users SET platform_role = 'ops_admin' WHERE id = $1`,
+      [reg.body.user.id],
+    );
+    await redis.set('sika:worker:heartbeat', String(Date.now()), 'EX', 90);
+
+    const detRes = await request(app.getHttpServer())
+      .get('/health/details')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+
+    expect(detRes.body.db).toBe('up');
+    expect(detRes.body.redis).toBe('up');
+    expect(detRes.body.migrations).toBe('up');
+    expect(detRes.body.email).toBeDefined();
+    expect(typeof detRes.body.email.provider).toBe('string');
+    expect(typeof detRes.body.email.configured).toBe('boolean');
+    expect(detRes.body.worker.status).toBe('up');
+    expect(typeof detRes.body.worker.heartbeatAgeSeconds).toBe('number');
   });
 });

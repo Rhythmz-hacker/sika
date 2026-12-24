@@ -7,13 +7,16 @@ import {
   Injectable,
   type NestMiddleware,
   ServiceUnavailableException,
+  UseGuards,
 } from '@nestjs/common';
 import type { NextFunction, Request, Response } from 'express';
 import type pg from 'pg';
 import { Redis } from 'ioredis';
 import { getEmailHealthStatus } from '@sika/notifications';
+import { JwtAuthGuard } from './auth/jwt-auth.guard.js';
 import { PG_POOL } from './database/database.module.js';
 import { SIKA_OPENAPI_SPEC } from './openapi.js';
+import { PlatformRoleGuard, RequirePlatformRoles } from './ops/platform-role.guard.js';
 import { REDIS_CLIENT } from './redis/redis.module.js';
 
 function resolveMigrationsDir(): string | null {
@@ -84,8 +87,7 @@ export class HealthController {
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
-  @Get('health')
-  async check() {
+  private async probe() {
     let dbUp = false;
     let redisUp = false;
     let migrationsUp = false;
@@ -104,31 +106,74 @@ export class HealthController {
       missingMigrations = mig.missing;
     }
 
+    let workerHeartbeatRaw: string | null = null;
     try {
       const pong = await this.redis.ping();
       redisUp = pong === 'PONG';
+      if (redisUp) {
+        workerHeartbeatRaw = await this.redis.get('sika:worker:heartbeat');
+      }
     } catch {
       redisUp = false;
     }
 
-    if (!dbUp || !redisUp || !migrationsUp) {
+    const heartbeatMs = workerHeartbeatRaw ? Number(workerHeartbeatRaw) : NaN;
+    const heartbeatAgeSeconds = Number.isFinite(heartbeatMs)
+      ? Math.max(0, Math.floor((Date.now() - heartbeatMs) / 1000))
+      : null;
+    const worker = {
+      status: heartbeatAgeSeconds !== null && heartbeatAgeSeconds <= 90 ? 'up' : 'stale',
+      heartbeatAgeSeconds,
+      lastHeartbeatAt: Number.isFinite(heartbeatMs) ? new Date(heartbeatMs).toISOString() : null,
+    };
+
+    return {
+      version: process.env.APP_VERSION ?? 'dev',
+      dbUp,
+      redisUp,
+      migrationsUp,
+      missingMigrations,
+      worker,
+    };
+  }
+
+  @Get('health')
+  async check() {
+    const p = await this.probe();
+    if (!p.dbUp || !p.redisUp || !p.migrationsUp) {
       throw new ServiceUnavailableException({
         status: 'error',
-        db: dbUp ? 'up' : 'down',
-        redis: redisUp ? 'up' : 'down',
-        migrations: migrationsUp ? 'up' : 'behind',
-        ...(missingMigrations.length > 0 ? { missingMigrations } : {}),
+        version: p.version,
       });
     }
 
     return {
       status: 'ok',
-      version: process.env.APP_VERSION ?? 'dev',
-      db: 'up',
-      redis: 'up',
-      migrations: 'up',
-      email: getEmailHealthStatus(),
+      version: p.version,
     };
+  }
+
+  @Get('health/details')
+  @UseGuards(JwtAuthGuard, PlatformRoleGuard)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  async details() {
+    const p = await this.probe();
+    const payload = {
+      status: p.dbUp && p.redisUp && p.migrationsUp ? 'ok' : 'error',
+      version: p.version,
+      db: p.dbUp ? 'up' : 'down',
+      redis: p.redisUp ? 'up' : 'down',
+      migrations: p.migrationsUp ? 'up' : 'behind',
+      ...(p.missingMigrations.length > 0 ? { missingMigrations: p.missingMigrations } : {}),
+      email: getEmailHealthStatus(),
+      worker: p.worker,
+    };
+
+    if (!p.dbUp || !p.redisUp || !p.migrationsUp) {
+      throw new ServiceUnavailableException(payload);
+    }
+
+    return payload;
   }
 
   @Get('v1/openapi.json')
