@@ -184,6 +184,7 @@ export class WorkerService {
           }
 
           if (payment.status !== 'succeeded') {
+            const wasExpired = payment.status === 'expired';
             await client.query(`UPDATE payments SET status = 'succeeded' WHERE id = $1`, [
               payment.id,
             ]);
@@ -191,62 +192,93 @@ export class WorkerService {
               `UPDATE payment_attempts SET status = 'succeeded', completed_at = COALESCE(completed_at, now()) WHERE id = $1`,
               [attempt.id],
             );
+
+            const feeMinor = toMinorUnits(payment.fee_minor as string);
+            const netMinor = amountMinor - feeMinor;
+            const currency = payment.currency as CurrencyCode;
+            const livemode = payment.livemode as boolean;
+
+            const clearing = await this.ledger.ensureAccount(client, {
+              ownerType: 'provider',
+              ownerId: cb.provider_id as string,
+              purpose: 'provider_clearing',
+              currency,
+              livemode,
+              normalBalance: 'debit',
+              allowNegative: true,
+              name: `${livemode ? 'Live' : 'Sandbox'} Clearing: ${cb.provider_name as string}`,
+            });
+            const merchantPending = await this.ledger.ensureAccount(client, {
+              ownerType: 'organization',
+              ownerId: payment.organization_id as string,
+              purpose: 'pending',
+              currency,
+              livemode,
+              normalBalance: 'credit',
+              allowNegative: false,
+              name: `Org ${payment.organization_id as string} (${livemode ? 'live' : 'test'} pending)`,
+            });
+            const platformFees = await this.ledger.ensureAccount(client, {
+              ownerType: 'platform',
+              ownerId: null,
+              purpose: 'fees_revenue',
+              currency,
+              livemode,
+              normalBalance: 'credit',
+              allowNegative: false,
+              name: `${livemode ? 'Live' : 'Sandbox'} Platform Fees Revenue (${currency})`,
+            });
+
+            const lines: Array<{ accountId: string; direction: 'debit' | 'credit'; amountMinor: bigint }> = [
+              { accountId: clearing.id, direction: 'debit', amountMinor },
+              { accountId: merchantPending.id, direction: 'credit', amountMinor: netMinor },
+            ];
+            if (feeMinor > 0n) {
+              lines.push({ accountId: platformFees.id, direction: 'credit', amountMinor: feeMinor });
+            }
+
+            await this.ledger.postJournal(client, {
+              type: 'payment_capture',
+              description: `Capture ${payment.reference as string}`,
+              currency,
+              livemode,
+              sourceType: 'payment',
+              sourceId: payment.id as string,
+              idempotencyKey: `payment:${payment.id as string}:capture`,
+              lines,
+            });
+
+            if (wasExpired) {
+              const assessRes = await client.query(
+                `INSERT INTO risk_assessments
+                   (subject_type, subject_id, organization_id, score, decision, signals)
+                 VALUES ('payment', $1, $2, 70, 'review', $3::jsonb)
+                 RETURNING id`,
+                [
+                  payment.id,
+                  payment.organization_id,
+                  JSON.stringify([
+                    {
+                      rule: 'late_success_after_expiry',
+                      weight: 70,
+                      detail: 'Provider succeeded callback arrived after payment expired',
+                    },
+                  ]),
+                ],
+              );
+              await client.query(`INSERT INTO review_cases (assessment_id) VALUES ($1)`, [
+                assessRes.rows[0]!.id,
+              ]);
+              await client.query(
+                `INSERT INTO notifications (organization_id, channel, destination, template, variables)
+                 VALUES ($1, 'email', 'ops@sika.gh', 'ops_late_success_after_expiry', $2::jsonb)`,
+                [
+                  payment.organization_id,
+                  JSON.stringify({ paymentReference: payment.reference }),
+                ],
+              );
+            }
           }
-
-          const feeMinor = toMinorUnits(payment.fee_minor as string);
-          const netMinor = amountMinor - feeMinor;
-          const currency = payment.currency as CurrencyCode;
-          const livemode = payment.livemode as boolean;
-
-          const clearing = await this.ledger.ensureAccount(client, {
-            ownerType: 'provider',
-            ownerId: cb.provider_id as string,
-            purpose: 'provider_clearing',
-            currency,
-            livemode,
-            normalBalance: 'debit',
-            allowNegative: true,
-            name: `${livemode ? 'Live' : 'Sandbox'} Clearing: ${cb.provider_name as string}`,
-          });
-          const merchantPending = await this.ledger.ensureAccount(client, {
-            ownerType: 'organization',
-            ownerId: payment.organization_id as string,
-            purpose: 'pending',
-            currency,
-            livemode,
-            normalBalance: 'credit',
-            allowNegative: false,
-            name: `Org ${payment.organization_id as string} (${livemode ? 'live' : 'test'} pending)`,
-          });
-          const platformFees = await this.ledger.ensureAccount(client, {
-            ownerType: 'platform',
-            ownerId: null,
-            purpose: 'fees_revenue',
-            currency,
-            livemode,
-            normalBalance: 'credit',
-            allowNegative: false,
-            name: `${livemode ? 'Live' : 'Sandbox'} Platform Fees Revenue (${currency})`,
-          });
-
-          const lines: Array<{ accountId: string; direction: 'debit' | 'credit'; amountMinor: bigint }> = [
-            { accountId: clearing.id, direction: 'debit', amountMinor },
-            { accountId: merchantPending.id, direction: 'credit', amountMinor: netMinor },
-          ];
-          if (feeMinor > 0n) {
-            lines.push({ accountId: platformFees.id, direction: 'credit', amountMinor: feeMinor });
-          }
-
-          await this.ledger.postJournal(client, {
-            type: 'payment_capture',
-            description: `Capture ${payment.reference as string}`,
-            currency,
-            livemode,
-            sourceType: 'payment',
-            sourceId: payment.id as string,
-            idempotencyKey: `payment:${payment.id as string}:capture`,
-            lines,
-          });
         } else if (['initiated', 'requires_action', 'pending'].includes(payment.status as string)) {
           await client.query(
             `UPDATE payments SET status = 'failed', failure_code = $1, failure_message = $2 WHERE id = $3`,
@@ -273,29 +305,170 @@ export class WorkerService {
   }
 
   /**
-   * 2. Payment expiry: moves timed-out prompts to 'expired'.
+   * 2. Payment expiry: queries provider first before expiring timed-out prompts.
+   *    - provider says succeeded -> mark succeeded and credit merchant
+   *    - provider says failed / not found -> mark expired (pin_timeout)
+   *    - provider unreachable / unknown -> leave pending, retry next run
    */
-  async expireTimedOutPayments(): Promise<number> {
-    return withTransaction(this.appPool, async (client) => {
-      const res = await client.query(
-        `UPDATE payments
-         SET status = 'expired', failure_code = 'pin_timeout', failure_message = 'Customer prompt expired'
-         WHERE status IN ('initiated', 'requires_action', 'pending')
-           AND expires_at IS NOT NULL
-           AND expires_at <= now()
-         RETURNING id`,
-      );
-      if (res.rowCount && res.rowCount > 0) {
-        const ids = res.rows.map((r) => r.id as string);
-        await client.query(
-          `UPDATE payment_attempts
-           SET status = 'timeout', completed_at = COALESCE(completed_at, now())
-           WHERE payment_id = ANY($1::uuid[]) AND status IN ('sent', 'pending')`,
-          [ids],
-        );
+  async expireTimedOutPayments(adapterOverride?: PaymentProviderAdapter): Promise<number> {
+    const dueRes = await this.appPool.query<{
+      id: string;
+      reference: string;
+      organization_id: string;
+      livemode: boolean;
+      amount_minor: string;
+      fee_minor: string;
+      currency: string;
+      attempt_id: string | null;
+      provider_id: string | null;
+      provider_reference: string | null;
+      adapter_class: string | null;
+      provider_name: string | null;
+    }>(
+      `SELECT p.id, p.reference, p.organization_id, p.livemode, p.amount_minor, p.fee_minor, p.currency,
+              pa.id AS attempt_id, pa.provider_id, pa.provider_reference,
+              pr.adapter_class, pr.name AS provider_name
+       FROM sika.payments p
+       LEFT JOIN LATERAL (
+         SELECT id, provider_id, provider_reference
+         FROM sika.payment_attempts
+         WHERE payment_id = p.id
+         ORDER BY attempt_number DESC
+         LIMIT 1
+       ) pa ON true
+       LEFT JOIN sika.providers pr ON pr.id = pa.provider_id
+       WHERE p.status IN ('initiated', 'requires_action', 'pending')
+         AND p.expires_at IS NOT NULL
+         AND p.expires_at <= now()
+       ORDER BY p.expires_at ASC
+       LIMIT 50`,
+    );
+
+    let transitioned = 0;
+
+    for (const row of dueRes.rows) {
+      let queryStatus: 'succeeded' | 'failed' | 'pending' | 'unknown' = 'failed';
+
+      if (row.provider_reference) {
+        const adapter =
+          adapterOverride ?? (row.adapter_class ? this.adapters.get(row.adapter_class) : undefined);
+        if (adapter) {
+          try {
+            const q = await adapter.queryTransaction(row.provider_reference);
+            queryStatus = q.status;
+          } catch {
+            // Provider unreachable -> leave pending and retry next run
+            continue;
+          }
+        }
       }
-      return res.rowCount ?? 0;
-    });
+
+      if (queryStatus === 'unknown' || queryStatus === 'pending') {
+        continue;
+      }
+
+      const changed = await withTransaction(this.appPool, async (client) => {
+        const lockRes = await client.query<{ status: string }>(
+          `SELECT status FROM sika.payments WHERE id = $1 FOR UPDATE`,
+          [row.id],
+        );
+        if (
+          lockRes.rowCount === 0 ||
+          !['initiated', 'requires_action', 'pending'].includes(lockRes.rows[0]!.status)
+        ) {
+          return false;
+        }
+
+        if (queryStatus === 'succeeded') {
+          await client.query(`UPDATE sika.payments SET status = 'succeeded' WHERE id = $1`, [row.id]);
+          if (row.attempt_id) {
+            await client.query(
+              `UPDATE sika.payment_attempts
+               SET status = 'succeeded', completed_at = COALESCE(completed_at, now())
+               WHERE id = $1`,
+              [row.attempt_id],
+            );
+          }
+
+          const amountMinor = toMinorUnits(row.amount_minor);
+          const feeMinor = toMinorUnits(row.fee_minor);
+          const netMinor = amountMinor - feeMinor;
+          const currency = row.currency as CurrencyCode;
+
+          const clearing = await this.ledger.ensureAccount(client, {
+            ownerType: 'provider',
+            ownerId: row.provider_id,
+            purpose: 'provider_clearing',
+            currency,
+            livemode: row.livemode,
+            normalBalance: 'debit',
+            allowNegative: true,
+            name: `${row.livemode ? 'Live' : 'Sandbox'} Clearing: ${row.provider_name ?? 'Provider'}`,
+          });
+          const merchantPending = await this.ledger.ensureAccount(client, {
+            ownerType: 'organization',
+            ownerId: row.organization_id,
+            purpose: 'pending',
+            currency,
+            livemode: row.livemode,
+            normalBalance: 'credit',
+            allowNegative: false,
+            name: `Org ${row.organization_id} (${row.livemode ? 'live' : 'test'} pending)`,
+          });
+          const platformFees = await this.ledger.ensureAccount(client, {
+            ownerType: 'platform',
+            ownerId: null,
+            purpose: 'fees_revenue',
+            currency,
+            livemode: row.livemode,
+            normalBalance: 'credit',
+            allowNegative: false,
+            name: `${row.livemode ? 'Live' : 'Sandbox'} Platform Fees Revenue (${currency})`,
+          });
+
+          const lines: Array<{ accountId: string; direction: 'debit' | 'credit'; amountMinor: bigint }> = [
+            { accountId: clearing.id, direction: 'debit', amountMinor },
+            { accountId: merchantPending.id, direction: 'credit', amountMinor: netMinor },
+          ];
+          if (feeMinor > 0n) {
+            lines.push({ accountId: platformFees.id, direction: 'credit', amountMinor: feeMinor });
+          }
+
+          await this.ledger.postJournal(client, {
+            type: 'payment_capture',
+            description: `Capture ${row.reference}`,
+            currency,
+            livemode: row.livemode,
+            sourceType: 'payment',
+            sourceId: row.id,
+            idempotencyKey: `payment:${row.id}:capture`,
+            lines,
+          });
+          return true;
+        }
+
+        // Provider confirmed failed / not found -> mark expired
+        await client.query(
+          `UPDATE sika.payments
+           SET status = 'expired', failure_code = 'pin_timeout', failure_message = 'Customer prompt expired'
+           WHERE id = $1`,
+          [row.id],
+        );
+        if (row.attempt_id) {
+          await client.query(
+            `UPDATE sika.payment_attempts
+             SET status = 'timeout', completed_at = COALESCE(completed_at, now())
+             WHERE id = $1`,
+            [row.attempt_id],
+          );
+        }
+        return true;
+      });
+
+      if (changed) transitioned++;
+    }
+
+    return transitioned;
   }
 
   /**

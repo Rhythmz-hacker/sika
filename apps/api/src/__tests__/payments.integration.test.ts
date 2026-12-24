@@ -611,4 +611,57 @@ describe('PaymentsModule & SandboxAggregator (Phase 5 integration)', () => {
       'refund.succeeded',
     ]);
   });
+
+  it('accepts late success callback after expiry, alerts Control, and auto-refunds if payment link is closed', async () => {
+    const { orgId, skTest } = await setupMerchantWithTestKey('late-exp-refund');
+
+    // Create a closed payment link
+    const linkRes = await pool.query<{ id: string }>(
+      `INSERT INTO sika.payment_links (organization_id, livemode, slug, title, amount_minor, active)
+       VALUES ($1, false, $2, 'Closed Link', 10000, false)
+       RETURNING id`,
+      [orgId, `closed-${Date.now()}`],
+    );
+
+    const pRes = await request(app.getHttpServer())
+      .post('/v1/payments')
+      .set('Authorization', `Bearer ${skTest}`)
+      .set('Idempotency-Key', `late-exp-${Date.now()}`)
+      .send({ amountMinor: 10000, rail: 'mtn_momo', payerPhone: '0244123456' })
+      .expect(201);
+
+    await pool.query(
+      `UPDATE sika.payments SET payment_link_id = $1, expires_at = now() - interval '1 minute' WHERE id = $2`,
+      [linkRes.rows[0]!.id, pRes.body.id],
+    );
+    await paymentsService.expireTimedOutPayments();
+
+    // Late success callback arrives after expiry
+    const cb = { providerReference: pRes.body.providerReference, status: 'succeeded' };
+    await request(app.getHttpServer())
+      .post('/v1/callbacks/sandbox_aggregator')
+      .set('x-sika-sandbox-signature', SandboxAggregatorAdapter.signCallbackBody(cb, callbackSecret))
+      .send(cb)
+      .expect(200);
+    await paymentsService.flushPendingCallbacks();
+
+    // Payment moved expired -> succeeded, Control review case + alert created, and auto-refund issued
+    const payRow = await pool.query(`SELECT status FROM sika.payments WHERE id = $1`, [pRes.body.id]);
+    expect(payRow.rows[0]!.status).toBe('succeeded');
+
+    const revRow = await pool.query(
+      `SELECT 1 FROM sika.risk_assessments WHERE subject_id = $1 AND signals::text LIKE '%late_success_after_expiry%'`,
+      [pRes.body.id],
+    );
+    expect(revRow.rowCount).toBe(1);
+
+    const refRow = await pool.query(
+      `SELECT status, reason FROM sika.refunds WHERE payment_id = $1`,
+      [pRes.body.id],
+    );
+    expect(refRow.rows[0]!.status).toBe('succeeded');
+    expect(refRow.rows[0]!.reason).toBe('late_success_closed_order');
+
+    await assertLedgerBalanced();
+  });
 });

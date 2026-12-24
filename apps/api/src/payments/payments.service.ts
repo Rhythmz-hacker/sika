@@ -705,6 +705,7 @@ export class PaymentsService {
           return;
         }
 
+        const wasExpired = payment.status === 'expired';
         if (payment.status !== 'succeeded') {
           await client.query(`UPDATE payments SET status = 'succeeded' WHERE id = $1`, [payment.id]);
           await client.query(
@@ -769,6 +770,79 @@ export class PaymentsService {
           idempotencyKey: `payment:${payment.id as string}:capture`,
           lines,
         });
+
+        if (wasExpired) {
+          // Alert Control whenever a late success callback arrives after expiry
+          const assessRes = await client.query(
+            `INSERT INTO risk_assessments
+               (subject_type, subject_id, organization_id, score, decision, signals)
+             VALUES ('payment', $1, $2, 70, 'review', $3::jsonb)
+             RETURNING id`,
+            [
+              payment.id,
+              payment.organization_id,
+              JSON.stringify([
+                {
+                  rule: 'late_success_after_expiry',
+                  weight: 70,
+                  detail: 'Provider succeeded callback arrived after payment expired',
+                },
+              ]),
+            ],
+          );
+          await client.query(`INSERT INTO review_cases (assessment_id) VALUES ($1)`, [
+            assessRes.rows[0]!.id,
+          ]);
+          await client.query(
+            `INSERT INTO notifications (organization_id, channel, destination, template, variables)
+             VALUES ($1, 'email', 'ops@sika.gh', 'ops_late_success_after_expiry', $2::jsonb)`,
+            [
+              payment.organization_id,
+              JSON.stringify({ paymentReference: payment.reference }),
+            ],
+          );
+
+          // If the associated payment link or order is closed, auto-refund the captured amount
+          let orderClosed = Boolean((payment.metadata as Record<string, unknown> | null)?.orderClosed);
+          if (!orderClosed && payment.payment_link_id) {
+            const linkRes = await client.query<{ active: boolean; expires_at: string | null }>(
+              `SELECT active, expires_at FROM payment_links WHERE id = $1`,
+              [payment.payment_link_id],
+            );
+            const link = linkRes.rows[0];
+            if (link && (!link.active || (link.expires_at && new Date(link.expires_at).getTime() <= Date.now()))) {
+              orderClosed = true;
+            }
+          }
+
+          if (orderClosed) {
+            const refundRef = generateReference('RF');
+            const refRes = await client.query<{ id: string }>(
+              `INSERT INTO refunds (reference, payment_id, amount_minor, currency, reason, status)
+               VALUES ($1, $2, $3, $4, 'late_success_closed_order', 'succeeded')
+               RETURNING id`,
+              [refundRef, payment.id, amountMinor.toString(), currency],
+            );
+            const refundId = refRes.rows[0]!.id;
+            const refundLines: Array<{ accountId: string; direction: 'debit' | 'credit'; amountMinor: bigint }> = [
+              { accountId: merchantPending.id, direction: 'debit', amountMinor: netMinor },
+              { accountId: clearing.id, direction: 'credit', amountMinor },
+            ];
+            if (feeMinor > 0n) {
+              refundLines.push({ accountId: platformFees.id, direction: 'debit', amountMinor: feeMinor });
+            }
+            await this.ledger.postJournal(client, {
+              type: 'refund',
+              description: `Auto-refund closed order ${payment.reference as string}`,
+              currency,
+              livemode,
+              sourceType: 'refund',
+              sourceId: refundId,
+              idempotencyKey: `refund:${refundId}:auto`,
+              lines: refundLines,
+            });
+          }
+        }
 
         if (payment.status !== 'succeeded') {
           await this.emitEvent(client, {

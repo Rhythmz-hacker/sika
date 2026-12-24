@@ -160,6 +160,66 @@ describe('WorkerService (Phase 6 integration)', () => {
     expect(pay.rows[0]!.status).toBe('expired');
   });
 
+  it('expireTimedOutPayments queries provider: succeeded credits merchant, unreachable stays pending', async () => {
+    const orgId = randomUUID();
+    const provRes = await appPool.query<{ id: string }>(
+      `SELECT id FROM sika.providers WHERE code = 'sandbox_aggregator' LIMIT 1`,
+    );
+    const providerId = provRes.rows[0]!.id;
+
+    await appPool.query(
+      `INSERT INTO sika.organizations (id, public_id, type, display_name)
+       VALUES ($1, $2, 'merchant', 'Query Expiry Org')`,
+      [orgId, `MID-${Math.floor(100000 + Math.random() * 899999)}`],
+    );
+
+    const pSuccId = randomUUID();
+    const pUnreachId = randomUUID();
+    await appPool.query(
+      `INSERT INTO sika.payments (id, reference, organization_id, livemode, amount_minor, fee_minor, currency, rail, channel, status, expires_at)
+       VALUES
+         ($1, $2, $3, false, 10000, 195, 'GHS', 'mtn_momo', 'api', 'pending', now() - interval '2 minutes'),
+         ($4, $5, $3, false, 10000, 195, 'GHS', 'mtn_momo', 'api', 'pending', now() - interval '2 minutes')`,
+      [
+        pSuccId,
+        `SK-QEXP-1-${Math.floor(1000 + Math.random() * 8999)}`,
+        orgId,
+        pUnreachId,
+        `SK-QEXP-2-${Math.floor(1000 + Math.random() * 8999)}`,
+      ],
+    );
+    await appPool.query(
+      `INSERT INTO sika.payment_attempts (payment_id, attempt_number, provider_id, provider_reference, status)
+       VALUES ($1, 1, $2, 'SBX-OK-1', 'pending'), ($3, 1, $2, 'SBX-DOWN-1', 'pending')`,
+      [pSuccId, providerId, pUnreachId],
+    );
+
+    const mockAdapter = {
+      code: 'sandbox_aggregator',
+      queryTransaction: async (ref: string) => {
+        if (ref === 'SBX-OK-1') return { providerReference: ref, status: 'succeeded' as const };
+        throw new Error('ECONNREFUSED provider unreachable');
+      },
+    } as never;
+
+    await worker.expireTimedOutPayments(mockAdapter);
+
+    const s1 = await appPool.query(`SELECT status FROM sika.payments WHERE id = $1`, [pSuccId]);
+    const s2 = await appPool.query(`SELECT status FROM sika.payments WHERE id = $1`, [pUnreachId]);
+    expect(s1.rows[0]!.status).toBe('succeeded');
+    expect(s2.rows[0]!.status).toBe('pending');
+
+    // Merchant pending account credited (10000 - 195 = 9805)
+    const bal = await appPool.query(
+      `SELECT b.balance_minor
+       FROM sika.ledger_balances b
+       JOIN sika.ledger_accounts a ON a.id = b.account_id
+       WHERE a.owner_id = $1 AND a.purpose = 'pending' AND a.livemode = false`,
+      [orgId],
+    );
+    expect(bal.rows[0]!.balance_minor).toBe('9805');
+  });
+
   it('delivers signed webhooks (Sika-Signature: t=...,v1=...), retries with backoff, and marks gave_up after 3 days with email alert', async () => {
     const orgId = randomUUID();
     const secret = 'whsec_test_signing_secret_123';
