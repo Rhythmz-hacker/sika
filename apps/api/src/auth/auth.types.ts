@@ -12,6 +12,7 @@ export interface AuthenticatedUser {
   userId: string;
   sessionId: string;
   platformRole: string;
+  platformRoles?: string[];
 }
 
 export interface TokenPair {

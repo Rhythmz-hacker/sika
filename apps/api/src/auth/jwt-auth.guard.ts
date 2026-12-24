@@ -14,14 +14,16 @@ import type { AuthenticatedUser } from './auth.types.js';
 export class JwtAuthGuard implements CanActivate {
   constructor(@Inject(AuthService) private readonly authService: AuthService) {}
 
-  canActivate(context: ExecutionContext): boolean {
+  async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest<Request & { user?: AuthenticatedUser }>();
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
       throw new UnauthorizedException('Missing Bearer token');
     }
     const token = authHeader.slice('Bearer '.length).trim();
-    req.user = this.authService.verifyAccessToken(token);
+    const user = this.authService.verifyAccessToken(token);
+    await this.authService.validateActiveSession(user.sessionId, user.userId);
+    req.user = user;
     return true;
   }
 }

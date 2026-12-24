@@ -5,6 +5,7 @@ import {
   HttpStatus,
   Inject,
   Injectable,
+  type OnModuleInit,
   UnauthorizedException,
 } from '@nestjs/common';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
@@ -16,18 +17,64 @@ import { withTransaction } from '@sika/ledger';
 import { hashForLookup, normalizeGhanaPhone } from '@sika/shared';
 import { loadConfig } from '../config.js';
 import { PG_POOL } from '../database/database.module.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
 import { REDIS_CLIENT } from '../redis/redis.module.js';
 import { OtpDispatcher } from './otp.dispatcher.js';
 import type { AuthenticatedUser, OtpChannel, OtpPurpose, TokenPair } from './auth.types.js';
 
 const ACCESS_TTL_SECONDS = 15 * 60; // 15 minutes
 const REFRESH_TTL_DAYS = 30;
+const WEB_IDLE_TTL_DAYS = 7;
+const REFRESH_GRACE_SECONDS = 10;
 const OTP_TTL_SECONDS = 5 * 60; // 5 minutes
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_RATE_LIMIT_MAX = 3;
 const OTP_RATE_LIMIT_WINDOW_SECONDS = 15 * 60; // 15 minutes
 const LOGIN_MAX_FAILED_ATTEMPTS = 5;
-const LOGIN_LOCKOUT_SECONDS = 15 * 60; // 15 minutes
+const LOGIN_LOCKOUT_MINUTES = 15;
+const PIN_MAX_FAILED_ATTEMPTS = 3;
+const PIN_LOCKOUT_MINUTES = 30;
+
+function parseDeviceInfo(userAgent?: string, ip?: string, sessionKindOverride?: 'web' | 'mobile') {
+  const ua = userAgent ?? '';
+  let platform: 'web' | 'ios' | 'android' = 'web';
+  if (/iphone|ipad|ipod|cfnetwork|darwin/i.test(ua)) platform = 'ios';
+  else if (/android|okhttp/i.test(ua)) platform = 'android';
+
+  const isMobileApp = sessionKindOverride === 'mobile' || /sika-mobile|expo|okhttp|cfnetwork/i.test(ua);
+  const sessionKind: 'web' | 'mobile' = isMobileApp ? 'mobile' : 'web';
+
+  let browser = 'Browser';
+  if (/sika-mobile|expo/i.test(ua)) browser = 'Sika Mobile';
+  else if (/edg\//i.test(ua)) browser = 'Edge';
+  else if (/chrome|crios/i.test(ua)) browser = 'Chrome';
+  else if (/firefox|fxios/i.test(ua)) browser = 'Firefox';
+  else if (/safari/i.test(ua)) browser = 'Safari';
+
+  let os = 'Unknown OS';
+  if (/mac os x|macintosh/i.test(ua)) os = 'macOS';
+  else if (/windows/i.test(ua)) os = 'Windows';
+  else if (/iphone|ipad/i.test(ua)) os = 'iOS';
+  else if (/android/i.test(ua)) os = 'Android';
+  else if (/linux/i.test(ua)) os = 'Linux';
+
+  const deviceName = ua ? `${browser} on ${os}` : 'Unknown device';
+
+  const cleanIp = (ip ?? '').replace(/^::ffff:/, '');
+  let locationApprox = 'Accra, GH';
+  if (
+    !cleanIp ||
+    cleanIp === '127.0.0.1' ||
+    cleanIp === '::1' ||
+    cleanIp.startsWith('10.') ||
+    cleanIp.startsWith('192.168.') ||
+    cleanIp.startsWith('172.')
+  ) {
+    locationApprox = 'Local / Private Network';
+  }
+
+  return { deviceName, platform, sessionKind, locationApprox };
+}
 
 function hashRefreshToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
@@ -42,14 +89,22 @@ function normalizeDestination(raw: string): { kind: 'phone' | 'email'; value: st
 }
 
 @Injectable()
-export class AuthService {
+export class AuthService implements OnModuleInit {
   private readonly config = loadConfig();
+  private dummyPasswordHash = '';
 
   constructor(
     @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
     @Inject(OtpDispatcher) private readonly otpDispatcher: OtpDispatcher,
+    @Inject(NotificationsService) private readonly notifications: NotificationsService,
   ) {}
+
+  async onModuleInit(): Promise<void> {
+    this.dummyPasswordHash = await argon2.hash('sika-dummy-constant-time-password', {
+      type: argon2.argon2id,
+    });
+  }
 
   async register(input: {
     fullName: string;
@@ -59,7 +114,10 @@ export class AuthService {
     deviceFingerprint?: string;
     ip?: string;
     userAgent?: string;
-  }): Promise<{ user: { id: string; fullName: string; phoneE164: string | null; email: string | null }; tokens: TokenPair }> {
+  }): Promise<{
+    user: { id: string; fullName: string; phoneE164: string | null; email: string | null };
+    tokens: TokenPair;
+  }> {
     if (!input.fullName?.trim()) {
       throw new BadRequestException('fullName is required');
     }
@@ -86,9 +144,27 @@ export class AuthService {
           userId: user.id as string,
           platformRole: user.platform_role as string,
           deviceFingerprint: input.deviceFingerprint,
+          trustDevice: true,
           ip: input.ip,
           userAgent: input.userAgent,
         });
+        if (user.email) {
+          const verifyToken = await this.notifications.createActionToken(client, {
+            userId: user.id as string,
+            purpose: 'verify_email',
+            ttlSeconds: 24 * 60 * 60,
+          });
+          await this.notifications.enqueueEmail(client, {
+            to: user.email as string,
+            template: 'verify_email',
+            data: {
+              fullName: user.full_name as string,
+              verifyUrl: `${this.notifications.getAppBaseUrl()}/verify-email?token=${verifyToken}`,
+            },
+            userId: user.id as string,
+            eventId: `register:${user.id}`,
+          });
+        }
         return { user, tokens };
       });
 
@@ -153,7 +229,6 @@ export class AuthService {
         [userId, normalized.value, input.purpose, channel, codeHash, OTP_TTL_SECONDS],
       );
 
-      // Only dispatch if user exists (or signup), but always return identical response
       if (userId !== null || input.purpose === 'signup') {
         await this.otpDispatcher.send({
           destination: normalized.value,
@@ -172,9 +247,37 @@ export class AuthService {
     purpose: OtpPurpose;
     code: string;
     deviceFingerprint?: string;
+    loginChallenge?: string;
     ip?: string;
     userAgent?: string;
   }): Promise<{ verified: true; tokens?: TokenPair }> {
+    let challengePayload: { sub: string; fpHash: string; purpose: string; type: string } | null =
+      null;
+    if (input.loginChallenge) {
+      try {
+        challengePayload = jwt.verify(input.loginChallenge, this.config.jwtAccessSecret) as {
+          sub: string;
+          fpHash: string;
+          purpose: string;
+          type: string;
+        };
+      } catch {
+        throw new UnauthorizedException('Invalid or expired login challenge');
+      }
+      if (
+        challengePayload.type !== 'login_challenge' ||
+        challengePayload.purpose !== 'login' ||
+        input.purpose !== 'login'
+      ) {
+        throw new UnauthorizedException('Login challenge purpose mismatch');
+      }
+      const expectedFp = input.deviceFingerprint
+        ? hashForLookup(input.deviceFingerprint, this.config.hashPepper)
+        : 'none';
+      if (challengePayload.fpHash !== expectedFp) {
+        throw new UnauthorizedException('Login challenge device mismatch');
+      }
+    }
     let normalized: { kind: 'phone' | 'email'; value: string };
     try {
       normalized = normalizeDestination(input.destination);
@@ -189,13 +292,21 @@ export class AuthService {
     const codeHash = hashForLookup(input.code, this.config.hashPepper);
 
     return withTransaction(this.pool, async (client) => {
-      const res = await client.query(
-        `SELECT * FROM otp_challenges
-         WHERE destination = $1 AND purpose = $2 AND consumed_at IS NULL
-         ORDER BY created_at DESC
-         LIMIT 1`,
-        [normalized.value, input.purpose],
-      );
+      const res = challengePayload
+        ? await client.query(
+            `SELECT * FROM otp_challenges
+             WHERE user_id = $1 AND purpose = 'login' AND consumed_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [challengePayload.sub],
+          )
+        : await client.query(
+            `SELECT * FROM otp_challenges
+             WHERE destination = $1 AND purpose = $2 AND consumed_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [normalized.value, input.purpose],
+          );
 
       if (res.rowCount === 0) {
         throw new UnauthorizedException('Invalid or expired OTP');
@@ -217,6 +328,11 @@ export class AuthService {
         throw new UnauthorizedException('Invalid or expired OTP');
       }
 
+      const userId = challenge.user_id as string | null;
+      if (challengePayload && userId !== challengePayload.sub) {
+        throw new UnauthorizedException('Login challenge user mismatch');
+      }
+
       const consumed = await client.query(
         `UPDATE otp_challenges SET consumed_at = now()
          WHERE id = $1 AND consumed_at IS NULL AND attempts < $2
@@ -227,7 +343,6 @@ export class AuthService {
         throw new UnauthorizedException('Invalid or expired OTP');
       }
 
-      const userId = challenge.user_id as string | null;
       if (!userId) {
         return { verified: true };
       }
@@ -246,7 +361,7 @@ export class AuthService {
 
       if (input.purpose === 'login' || input.purpose === 'signup') {
         const userRes = await client.query(
-          `SELECT id, platform_role, status FROM users WHERE id = $1`,
+          `SELECT id, full_name, email, phone_e164, platform_role, status FROM users WHERE id = $1`,
           [userId],
         );
         const user = userRes.rows[0]!;
@@ -257,9 +372,42 @@ export class AuthService {
           userId: user.id as string,
           platformRole: user.platform_role as string,
           deviceFingerprint: input.deviceFingerprint,
+          trustDevice: Boolean(input.deviceFingerprint),
           ip: input.ip,
           userAgent: input.userAgent,
         });
+
+        if (input.purpose === 'login') {
+          const devInfo = parseDeviceInfo(input.userAgent, input.ip);
+          const vars = JSON.stringify({
+            title: 'New sign-in to your Sika account',
+            deviceName: devInfo.deviceName,
+            platform: devInfo.platform,
+            locationApprox: devInfo.locationApprox,
+          });
+          if (user.phone_e164) {
+            await client.query(
+              `INSERT INTO sika.notifications (user_id, channel, destination, template, variables)
+               VALUES ($1, 'sms', $2, 'new_device_signin', $3::jsonb)`,
+              [user.id, user.phone_e164, vars],
+            );
+          }
+          if (user.email) {
+            await this.notifications.enqueueEmail(client, {
+              to: user.email as string,
+              template: 'new_device_signin',
+              data: {
+                fullName: user.full_name as string,
+                device: devInfo.deviceName,
+                location: devInfo.locationApprox,
+                time: new Date().toUTCString(),
+                notYouUrl: `${this.notifications.getAppBaseUrl()}/dashboard/settings/security`,
+              },
+              userId: user.id as string,
+            });
+          }
+        }
+
         return { verified: true, tokens };
       }
 
@@ -273,11 +421,24 @@ export class AuthService {
     deviceFingerprint?: string;
     ip?: string;
     userAgent?: string;
-  }): Promise<{ user: { id: string; fullName: string; phoneE164: string | null; email: string | null }; tokens: TokenPair }> {
+  }): Promise<
+    | {
+        requiresOtp: true;
+        channel: OtpChannel;
+        expiresInSeconds: number;
+        loginChallenge: string;
+      }
+    | {
+        requiresOtp: false;
+        user: { id: string; fullName: string; phoneE164: string | null; email: string | null };
+        tokens: TokenPair;
+      }
+  > {
     let normalized: { kind: 'phone' | 'email'; value: string };
     try {
       normalized = normalizeDestination(input.identifier);
     } catch {
+      await argon2.verify(this.dummyPasswordHash, input.password ?? '');
       throw new UnauthorizedException('Invalid credentials');
     }
 
@@ -289,6 +450,7 @@ export class AuthService {
     );
 
     if (userLookup.rowCount === 0) {
+      await argon2.verify(this.dummyPasswordHash, input.password ?? '');
       throw new UnauthorizedException('Invalid credentials');
     }
 
@@ -299,9 +461,7 @@ export class AuthService {
       throw new UnauthorizedException('Account is not active');
     }
 
-    const lockKey = `auth:lock:${userId}`;
-    const isLocked = await this.redis.get(lockKey);
-    if (isLocked) {
+    if (user.locked_until && new Date(user.locked_until as string).getTime() > Date.now()) {
       throw new HttpException(
         'Account temporarily locked due to too many failed login attempts. Try again in 15 minutes.',
         423,
@@ -309,19 +469,27 @@ export class AuthService {
     }
 
     const passwordHash = user.password_hash as string | null;
-    const passwordValid = passwordHash ? await argon2.verify(passwordHash, input.password) : false;
+    const passwordValid = passwordHash
+      ? await argon2.verify(passwordHash, input.password ?? '')
+      : await argon2.verify(this.dummyPasswordHash, input.password ?? '').then(() => false);
 
     if (!passwordValid) {
       const updated = await this.pool.query(
         `UPDATE sika.users
-         SET failed_login_count = failed_login_count + 1
+         SET failed_login_count = CASE
+               WHEN locked_until IS NOT NULL AND locked_until <= now() THEN 1
+               ELSE failed_login_count + 1
+             END,
+             locked_until = CASE
+               WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= now() THEN 1 ELSE failed_login_count + 1 END) >= $2
+               THEN now() + make_interval(mins => $3)
+               ELSE NULL
+             END
          WHERE id = $1
-         RETURNING failed_login_count`,
-        [userId],
+         RETURNING failed_login_count, locked_until`,
+        [userId, LOGIN_MAX_FAILED_ATTEMPTS, LOGIN_LOCKOUT_MINUTES],
       );
-      const failedCount = Number(updated.rows[0]!.failed_login_count);
-      if (failedCount >= LOGIN_MAX_FAILED_ATTEMPTS) {
-        await this.redis.set(lockKey, '1', 'EX', LOGIN_LOCKOUT_SECONDS);
+      if (updated.rows[0]!.locked_until !== null) {
         throw new HttpException(
           'Account temporarily locked due to too many failed login attempts. Try again in 15 minutes.',
           423,
@@ -330,23 +498,66 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
-    await this.redis.del(lockKey);
+    await this.pool.query(
+      `UPDATE sika.users SET failed_login_count = 0, locked_until = NULL, last_login_at = now() WHERE id = $1`,
+      [userId],
+    );
 
-    const tokens = await withTransaction(this.pool, async (client) => {
-      await client.query(
-        `UPDATE users SET failed_login_count = 0, last_login_at = now() WHERE id = $1`,
-        [userId],
+    let deviceTrusted = false;
+    if (input.deviceFingerprint) {
+      const fpHash = hashForLookup(input.deviceFingerprint, this.config.hashPepper);
+      const devRes = await this.pool.query(
+        `SELECT id, trusted FROM sika.devices WHERE user_id = $1 AND fingerprint_hash = $2`,
+        [userId, fpHash],
       );
-      return this.issueSessionTokens(client, {
+      if (devRes.rowCount && devRes.rowCount > 0 && devRes.rows[0]!.trusted === true) {
+        deviceTrusted = true;
+      } else {
+        await this.pool.query(
+          `INSERT INTO sika.devices (user_id, fingerprint_hash, trusted, last_ip)
+           VALUES ($1, $2, false, $3::inet)
+           ON CONFLICT (user_id, fingerprint_hash)
+           DO UPDATE SET last_seen_at = now(), last_ip = COALESCE(EXCLUDED.last_ip, devices.last_ip)`,
+          [userId, fpHash, input.ip ?? null],
+        );
+      }
+    }
+
+    const role = user.platform_role as string;
+    const isOpsUser = role !== 'none' && role !== 'super_admin';
+    if (role !== 'super_admin' && (isOpsUser || !deviceTrusted)) {
+      const destination = (user.phone_e164 as string | null) ?? (user.email as string);
+      const channel: OtpChannel = user.phone_e164 ? 'sms' : 'email';
+      await this.requestOtp({ destination, purpose: 'login', channel });
+      const fpHash = input.deviceFingerprint
+        ? hashForLookup(input.deviceFingerprint, this.config.hashPepper)
+        : 'none';
+      const loginChallenge = jwt.sign(
+        { type: 'login_challenge', sub: userId, fpHash, purpose: 'login' },
+        this.config.jwtAccessSecret,
+        { expiresIn: OTP_TTL_SECONDS },
+      );
+      return {
+        requiresOtp: true,
+        channel,
+        expiresInSeconds: OTP_TTL_SECONDS,
+        loginChallenge,
+      };
+    }
+
+    const tokens = await withTransaction(this.pool, async (client) =>
+      this.issueSessionTokens(client, {
         userId,
         platformRole: user.platform_role as string,
         deviceFingerprint: input.deviceFingerprint,
+        trustDevice: true,
         ip: input.ip,
         userAgent: input.userAgent,
-      });
-    });
+      }),
+    );
 
     return {
+      requiresOtp: false,
       user: {
         id: userId,
         fullName: user.full_name as string,
@@ -367,104 +578,354 @@ export class AuthService {
     }
     const tokenHash = hashRefreshToken(input.refreshToken);
 
-    const lookup = await this.pool.query(
-      `SELECT s.*, u.platform_role, u.status AS user_status
-       FROM sika.sessions s
-       JOIN sika.users u ON u.id = s.user_id
-       WHERE s.refresh_token_hash = $1`,
-      [tokenHash],
-    );
-
-    if (lookup.rowCount === 0) {
-      throw new UnauthorizedException('Invalid refresh token');
-    }
-
-    const session = lookup.rows[0]!;
-    const userId = session.user_id as string;
-
-    // Token theft detection: a previously rotated/revoked refresh token was replayed!
-    if (session.revoked_at !== null) {
-      await this.pool.query(
-        `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
-        [userId],
+    const result = await withTransaction(this.pool, async (client) => {
+      const lookup = await client.query(
+        `SELECT s.*, u.platform_role, u.status AS user_status
+         FROM sika.sessions s
+         JOIN sika.users u ON u.id = s.user_id
+         WHERE s.refresh_token_hash = $1
+         FOR UPDATE OF s`,
+        [tokenHash],
       );
-      throw new UnauthorizedException('Refresh token reuse detected; all sessions revoked');
-    }
 
-    if (new Date(session.expires_at as string).getTime() <= Date.now()) {
-      await this.pool.query(`UPDATE sika.sessions SET revoked_at = now() WHERE id = $1`, [
-        session.id,
-      ]);
-      throw new UnauthorizedException('Refresh token expired');
-    }
-
-    if (session.user_status !== 'active') {
-      throw new UnauthorizedException('Account is not active');
-    }
-
-    return withTransaction(this.pool, async (client) => {
-      // Atomic rotation check
-      const rotated = await client.query(
-        `UPDATE sessions SET revoked_at = now()
-         WHERE id = $1 AND revoked_at IS NULL
-         RETURNING id`,
-        [session.id],
-      );
-      if (rotated.rowCount === 0) {
-        throw new UnauthorizedException('Refresh token reuse detected');
+      if (lookup.rowCount === 0) {
+        throw new UnauthorizedException('Invalid refresh token');
       }
 
-      return this.issueSessionTokens(client, {
+      const session = lookup.rows[0]!;
+      const userId = session.user_id as string;
+
+      if (session.revoked_at !== null) {
+        // Allow a 10-second grace window when two tabs refresh the same rotated token simultaneously
+        if (session.replaced_by_session_id && session.rotated_at) {
+          const elapsedMs = Date.now() - new Date(session.rotated_at as string).getTime();
+          if (elapsedMs <= REFRESH_GRACE_SECONDS * 1000) {
+            const cached = await this.redis.get(`refresh:grace:${session.id as string}`);
+            if (cached) {
+              const repCheck = await client.query(
+                `SELECT revoked_at FROM sika.sessions WHERE id = $1`,
+                [session.replaced_by_session_id],
+              );
+              if (repCheck.rowCount && repCheck.rows[0]!.revoked_at === null) {
+                return { tokens: JSON.parse(cached) as TokenPair, rotatedFromSessionId: null };
+              }
+            }
+          }
+        }
+
+        await client.query(
+          `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
+          [userId],
+        );
+        return { tokens: null, rotatedFromSessionId: null, error: 'Refresh token reuse detected; all sessions revoked' };
+      }
+
+      if (new Date(session.expires_at as string).getTime() <= Date.now()) {
+        await client.query(`UPDATE sika.sessions SET revoked_at = now() WHERE id = $1`, [
+          session.id,
+        ]);
+        return { tokens: null, rotatedFromSessionId: null, error: 'Refresh token expired' };
+      }
+
+      if (
+        session.idle_expires_at &&
+        new Date(session.idle_expires_at as string).getTime() <= Date.now()
+      ) {
+        await client.query(`UPDATE sika.sessions SET revoked_at = now() WHERE id = $1`, [
+          session.id,
+        ]);
+        return { tokens: null, rotatedFromSessionId: null, error: 'Session expired due to inactivity' };
+      }
+
+      if (session.user_status !== 'active') {
+        return { tokens: null, rotatedFromSessionId: null, error: 'Account is not active' };
+      }
+
+      await client.query(
+        `UPDATE sessions SET revoked_at = now(), rotated_at = now() WHERE id = $1`,
+        [session.id],
+      );
+
+      const issued = await this.issueSessionTokens(client, {
         userId,
         platformRole: session.platform_role as string,
         deviceId: (session.device_id as string | null) ?? undefined,
+        sessionKind: (session.session_kind as 'web' | 'mobile' | undefined) ?? undefined,
         ip: input.ip,
         userAgent: input.userAgent,
       });
+
+      const newPayload = jwt.decode(issued.accessToken) as { sid: string };
+      await client.query(
+        `UPDATE sessions SET replaced_by_session_id = $1 WHERE id = $2`,
+        [newPayload.sid, session.id],
+      );
+
+      await this.redis.set(
+        `refresh:grace:${session.id as string}`,
+        JSON.stringify(issued),
+        'EX',
+        REFRESH_GRACE_SECONDS,
+      );
+
+      return { tokens: issued, rotatedFromSessionId: session.id as string };
     });
+
+    if (!result.tokens) {
+      throw new UnauthorizedException(result.error ?? 'Invalid refresh token');
+    }
+    return result.tokens;
   }
 
-  async logout(refreshToken: string): Promise<void> {
-    if (!refreshToken) return;
-    const tokenHash = hashRefreshToken(refreshToken);
+  async logout(refreshToken?: string, sessionId?: string): Promise<void> {
+    if (refreshToken) {
+      const tokenHash = hashRefreshToken(refreshToken);
+      await this.pool.query(
+        `UPDATE sika.sessions SET revoked_at = now() WHERE refresh_token_hash = $1 AND revoked_at IS NULL`,
+        [tokenHash],
+      );
+    }
+    if (sessionId) {
+      await this.pool.query(
+        `UPDATE sika.sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL`,
+        [sessionId],
+      );
+    }
+  }
+
+  async logoutAll(userId: string): Promise<void> {
     await this.pool.query(
-      `UPDATE sika.sessions SET revoked_at = now() WHERE refresh_token_hash = $1 AND revoked_at IS NULL`,
-      [tokenHash],
+      `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
+      [userId],
     );
   }
 
-  async setWalletPin(userId: string, pin: string): Promise<void> {
+  async listSessions(userId: string, currentSessionId: string) {
+    const res = await this.pool.query(
+      `SELECT id, device_id, device_name, platform, location_approx, session_kind,
+              created_at, last_active_at, expires_at
+       FROM sika.sessions
+       WHERE user_id = $1
+         AND revoked_at IS NULL
+         AND expires_at > now()
+         AND (idle_expires_at IS NULL OR idle_expires_at > now())
+       ORDER BY last_active_at DESC`,
+      [userId],
+    );
+    return res.rows.map((r) => ({
+      id: r.id as string,
+      deviceId: (r.device_id as string | null) ?? null,
+      deviceName: (r.device_name as string | null) ?? 'Unknown device',
+      platform: (r.platform as string | null) ?? 'web',
+      locationApprox: (r.location_approx as string | null) ?? 'Accra, GH',
+      sessionKind: r.session_kind as string,
+      createdAt: r.created_at,
+      lastActiveAt: r.last_active_at,
+      expiresAt: r.expires_at,
+      isCurrent: r.id === currentSessionId,
+    }));
+  }
+
+  async revokeSession(userId: string, sessionId: string): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      const res = await client.query(
+        `UPDATE sika.sessions SET revoked_at = now()
+         WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+         RETURNING device_id`,
+        [sessionId, userId],
+      );
+      const deviceId = res.rows[0]?.device_id as string | null | undefined;
+      if (deviceId) {
+        await client.query(
+          `UPDATE sika.devices SET trusted = false WHERE id = $1 AND user_id = $2`,
+          [deviceId, userId],
+        );
+      }
+    });
+  }
+
+  async changePassword(userId: string, currentPassword: string, newPassword: string): Promise<void> {
+    if (!newPassword || newPassword.length < 8) {
+      throw new BadRequestException('New password must be at least 8 characters');
+    }
+    const uRes = await this.pool.query(
+      `SELECT password_hash FROM sika.users WHERE id = $1`,
+      [userId],
+    );
+    if (uRes.rowCount === 0 || !uRes.rows[0]!.password_hash) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
+    const valid = await argon2.verify(uRes.rows[0]!.password_hash as string, currentPassword);
+    if (!valid) {
+      throw new UnauthorizedException('Current password is incorrect');
+    }
+    const newHash = await argon2.hash(newPassword, { type: argon2.argon2id });
+    await withTransaction(this.pool, async (client) => {
+      const updated = await client.query<{ email: string | null; full_name: string }>(
+        `UPDATE sika.users SET password_hash = $1 WHERE id = $2 RETURNING email, full_name`,
+        [newHash, userId],
+      );
+      await client.query(
+        `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
+        [userId],
+      );
+      const u = updated.rows[0];
+      if (u?.email) {
+        await this.notifications.enqueueEmail(client, {
+          to: u.email,
+          template: 'password_changed',
+          data: {
+            fullName: u.full_name,
+            changedAt: new Date().toUTCString(),
+            securityUrl: `${this.notifications.getAppBaseUrl()}/dashboard/settings/security`,
+          },
+          userId,
+        });
+      }
+    });
+  }
+
+  async validateActiveSession(sessionId: string, userId: string): Promise<void> {
+    const res = await this.pool.query(
+      `SELECT s.id, s.revoked_at, s.expires_at, s.idle_expires_at, s.session_kind, u.status AS user_status
+       FROM sika.sessions s
+       JOIN sika.users u ON u.id = s.user_id
+       WHERE s.id = $1 AND s.user_id = $2`,
+      [sessionId, userId],
+    );
+    if (res.rowCount === 0) {
+      throw new UnauthorizedException('Session not found');
+    }
+    const s = res.rows[0]!;
+    if (s.revoked_at !== null || s.user_status !== 'active') {
+      throw new UnauthorizedException('Session has been revoked');
+    }
+    if (new Date(s.expires_at as string).getTime() <= Date.now()) {
+      throw new UnauthorizedException('Session expired');
+    }
+    if (s.idle_expires_at && new Date(s.idle_expires_at as string).getTime() <= Date.now()) {
+      await this.pool.query(`UPDATE sika.sessions SET revoked_at = now() WHERE id = $1`, [sessionId]);
+      throw new UnauthorizedException('Session expired due to inactivity');
+    }
+    // Slide last_active_at and 7-day idle window for web sessions
+    await this.pool.query(
+      s.session_kind === 'web'
+        ? `UPDATE sika.sessions
+           SET last_active_at = now(),
+               idle_expires_at = LEAST(expires_at, now() + make_interval(days => $2))
+           WHERE id = $1`
+        : `UPDATE sika.sessions SET last_active_at = now() WHERE id = $1`,
+      s.session_kind === 'web' ? [sessionId, WEB_IDLE_TTL_DAYS] : [sessionId],
+    );
+  }
+
+  async setWalletPin(userId: string, pin: string, otpCode?: string): Promise<void> {
     if (!/^\d{4,6}$/.test(pin)) {
       throw new BadRequestException('Wallet PIN must be 4 to 6 digits');
     }
+    const existing = await this.pool.query(
+      `SELECT wallet_pin_hash, pin_reset_required, phone_e164 FROM sika.users WHERE id = $1`,
+      [userId],
+    );
+    const row = existing.rows[0];
+    if (!row) {
+      throw new UnauthorizedException('User not found');
+    }
+    if (row.pin_reset_required) {
+      if (!otpCode?.trim() || !row.phone_e164) {
+        throw new BadRequestException('SMS OTP verification is required to set a new PIN after reset');
+      }
+      await this.verifyOtp({
+        destination: row.phone_e164 as string,
+        purpose: 'wallet_pin_reset',
+        code: otpCode.trim(),
+      });
+    }
+    const hadPin = Boolean(row.wallet_pin_hash);
     const pinHash = await argon2.hash(pin, { type: argon2.argon2id });
-    await this.pool.query(`UPDATE sika.users SET wallet_pin_hash = $1 WHERE id = $2`, [
-      pinHash,
-      userId,
-    ]);
+    await withTransaction(this.pool, async (client) => {
+      await client.query(
+        `UPDATE sika.users
+         SET wallet_pin_hash = $1, failed_pin_count = 0, pin_locked_until = NULL, pin_reset_required = false
+         WHERE id = $2`,
+        [pinHash, userId],
+      );
+      if (hadPin) {
+        await client.query(
+          `UPDATE sika.sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`,
+          [userId],
+        );
+      }
+    });
   }
 
   async verifyWalletPin(userId: string, pin: string): Promise<boolean> {
-    const res = await this.pool.query(`SELECT wallet_pin_hash FROM sika.users WHERE id = $1`, [
-      userId,
-    ]);
+    const res = await this.pool.query(
+      `SELECT wallet_pin_hash, failed_pin_count, pin_locked_until FROM sika.users WHERE id = $1`,
+      [userId],
+    );
     if (res.rowCount === 0 || !res.rows[0]!.wallet_pin_hash) {
       return false;
     }
-    return argon2.verify(res.rows[0]!.wallet_pin_hash as string, pin);
+
+    const row = res.rows[0]!;
+    if (row.pin_locked_until && new Date(row.pin_locked_until as string).getTime() > Date.now()) {
+      throw new HttpException(
+        'Wallet PIN temporarily locked due to too many failed attempts. Try again in 30 minutes.',
+        423,
+      );
+    }
+
+    const ok = await argon2.verify(row.wallet_pin_hash as string, pin);
+    if (!ok) {
+      const updated = await this.pool.query(
+        `UPDATE sika.users
+         SET failed_pin_count = CASE
+               WHEN pin_locked_until IS NOT NULL AND pin_locked_until <= now() THEN 1
+               ELSE failed_pin_count + 1
+             END,
+             pin_locked_until = CASE
+               WHEN (CASE WHEN pin_locked_until IS NOT NULL AND pin_locked_until <= now() THEN 1 ELSE failed_pin_count + 1 END) >= $2
+               THEN now() + make_interval(mins => $3)
+               ELSE NULL
+             END
+         WHERE id = $1
+         RETURNING pin_locked_until`,
+        [userId, PIN_MAX_FAILED_ATTEMPTS, PIN_LOCKOUT_MINUTES],
+      );
+      if (updated.rows[0]!.pin_locked_until !== null) {
+        throw new HttpException(
+          'Wallet PIN temporarily locked due to too many failed attempts. Try again in 30 minutes.',
+          423,
+        );
+      }
+      return false;
+    }
+
+    await this.pool.query(
+      `UPDATE sika.users SET failed_pin_count = 0, pin_locked_until = NULL WHERE id = $1`,
+      [userId],
+    );
+    return true;
   }
 
   async getMe(userId: string) {
     const res = await this.pool.query(
-      `SELECT id, full_name, email, phone_e164, phone_verified_at, email_verified_at,
-              preferred_language, platform_role, status, created_at
-       FROM sika.users WHERE id = $1`,
+      `SELECT u.id, u.full_name, u.email, u.phone_e164, u.phone_verified_at, u.email_verified_at,
+              u.preferred_language, u.platform_role, u.status, u.created_at,
+              COALESCE(array_agg(sr.role::text) FILTER (WHERE sr.role IS NOT NULL), '{}') AS staff_roles
+       FROM sika.users u
+       LEFT JOIN sika.staff_roles sr ON sr.user_id = u.id
+       WHERE u.id = $1
+       GROUP BY u.id`,
       [userId],
     );
     if (res.rowCount === 0) {
       throw new UnauthorizedException('User not found');
     }
     const row = res.rows[0]!;
+    const roleSet = new Set<string>(((row.staff_roles as string[]) ?? []).filter((r) => r && r !== 'none'));
+    if (row.platform_role && row.platform_role !== 'none') roleSet.add(row.platform_role as string);
     return {
       id: row.id as string,
       fullName: row.full_name as string,
@@ -474,6 +935,7 @@ export class AuthService {
       emailVerifiedAt: row.email_verified_at,
       preferredLanguage: row.preferred_language as string,
       platformRole: row.platform_role as string,
+      platformRoles: Array.from(roleSet),
       status: row.status as string,
       createdAt: row.created_at,
     };
@@ -502,22 +964,30 @@ export class AuthService {
       userId: string;
       platformRole: string;
       deviceFingerprint?: string;
+      trustDevice?: boolean;
       deviceId?: string;
+      sessionKind?: 'web' | 'mobile';
       ip?: string;
       userAgent?: string;
     },
   ): Promise<TokenPair> {
+    const devInfo = parseDeviceInfo(params.userAgent, params.ip, params.sessionKind);
     let deviceId = params.deviceId ?? null;
 
     if (!deviceId && params.deviceFingerprint) {
       const fpHash = hashForLookup(params.deviceFingerprint, this.config.hashPepper);
+      const trusted = params.trustDevice ?? false;
       const devRes = await client.query(
-        `INSERT INTO devices (user_id, fingerprint_hash, last_ip)
-         VALUES ($1, $2, $3::inet)
+        `INSERT INTO devices (user_id, fingerprint_hash, platform, trusted, last_ip)
+         VALUES ($1, $2, $3, $4, $5::inet)
          ON CONFLICT (user_id, fingerprint_hash)
-         DO UPDATE SET last_seen_at = now(), last_ip = COALESCE(EXCLUDED.last_ip, devices.last_ip)
+         DO UPDATE SET
+           trusted = devices.trusted OR EXCLUDED.trusted,
+           platform = COALESCE(EXCLUDED.platform, devices.platform),
+           last_seen_at = now(),
+           last_ip = COALESCE(EXCLUDED.last_ip, devices.last_ip)
          RETURNING id`,
-        [params.userId, fpHash, params.ip ?? null],
+        [params.userId, fpHash, devInfo.platform, trusted, params.ip ?? null],
       );
       deviceId = devRes.rows[0]!.id as string;
     }
@@ -525,31 +995,57 @@ export class AuthService {
     const refreshToken = `sk_rt_${randomBytes(48).toString('base64url')}`;
     const refreshTokenHash = hashRefreshToken(refreshToken);
 
+    const isOpsUser = params.platformRole !== 'none';
+    const accessTtl = isOpsUser ? 30 * 60 : ACCESS_TTL_SECONDS;
+    const effectiveKind = isOpsUser ? 'ops' : devInfo.sessionKind;
+
     const sessionRes = await client.query(
-      `INSERT INTO sessions (user_id, device_id, refresh_token_hash, ip, user_agent, expires_at)
-       VALUES ($1, $2, $3, $4::inet, $5, now() + make_interval(days => $6))
-       RETURNING id`,
-      [
-        params.userId,
-        deviceId,
-        refreshTokenHash,
-        params.ip ?? null,
-        params.userAgent ?? null,
-        REFRESH_TTL_DAYS,
-      ],
+      isOpsUser
+        ? `INSERT INTO sessions
+             (user_id, device_id, refresh_token_hash, ip, user_agent, expires_at, idle_expires_at, session_kind, device_name, platform, location_approx)
+           VALUES ($1, $2, $3, $4::inet, $5, now() + interval '30 minutes', now() + interval '30 minutes', 'ops', $6, $7, $8)
+           RETURNING id`
+        : `INSERT INTO sessions
+             (user_id, device_id, refresh_token_hash, ip, user_agent, expires_at, idle_expires_at, session_kind, device_name, platform, location_approx)
+           VALUES ($1, $2, $3, $4::inet, $5, now() + make_interval(days => $6), now() + make_interval(days => $7), $8, $9, $10, $11)
+           RETURNING id`,
+      isOpsUser
+        ? [
+            params.userId,
+            deviceId,
+            refreshTokenHash,
+            params.ip ?? null,
+            params.userAgent ?? null,
+            devInfo.deviceName,
+            devInfo.platform,
+            devInfo.locationApprox,
+          ]
+        : [
+            params.userId,
+            deviceId,
+            refreshTokenHash,
+            params.ip ?? null,
+            params.userAgent ?? null,
+            REFRESH_TTL_DAYS,
+            effectiveKind === 'mobile' ? REFRESH_TTL_DAYS : WEB_IDLE_TTL_DAYS,
+            effectiveKind,
+            devInfo.deviceName,
+            devInfo.platform,
+            devInfo.locationApprox,
+          ],
     );
     const sessionId = sessionRes.rows[0]!.id as string;
 
     const accessToken = jwt.sign(
       { sub: params.userId, sid: sessionId, role: params.platformRole },
       this.config.jwtAccessSecret,
-      { expiresIn: ACCESS_TTL_SECONDS },
+      { expiresIn: accessTtl },
     );
 
     return {
       accessToken,
       refreshToken,
-      expiresIn: ACCESS_TTL_SECONDS,
+      expiresIn: accessTtl,
     };
   }
 }

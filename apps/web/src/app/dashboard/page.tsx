@@ -1,0 +1,138 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { formatMinor } from '@sika/shared/money';
+import { MoneyText, SikaCard } from '@sika/ui';
+import { useDashboard } from '@/components/dashboard-context';
+import { MerchantCharts, type DashboardChartsData } from '@/components/merchant-charts';
+import { bffFetch } from '@/lib/browser-api';
+
+interface SummaryResponse {
+  balances: {
+    available: { balanceMinor: string; availableMinor: string };
+    pending: { balanceMinor: string; availableMinor: string };
+    reserve: { balanceMinor: string; availableMinor: string };
+  };
+  today: {
+    successful_count: number;
+    attempted_count: number;
+    volume_minor: string;
+    success_rate_pct: string;
+  };
+  volumeSeries: Array<{ day: string; volume_minor: string; count: number }>;
+  paymentMix: Array<{ rail: string; count: number; volume_minor: string }>;
+  recentPayments: Array<{
+    id: string;
+    reference: string;
+    amount_minor: string;
+    net_minor: string;
+    rail: string;
+    status: string;
+    payer_name_resolved: string | null;
+    created_at: string;
+  }>;
+  charts?: DashboardChartsData;
+}
+
+export default function DashboardOverviewPage() {
+  const { org, livemode } = useDashboard();
+  const [data, setData] = useState<SummaryResponse | null>(null);
+  const [days, setDays] = useState<7 | 30 | 90>(30);
+
+  useEffect(() => {
+    if (!org) return;
+    bffFetch<SummaryResponse>(
+      `/api/proxy/organizations/${org.id}/dashboard?livemode=${livemode}&days=${days}`,
+    ).then((res) => {
+      if (res.ok) setData(res.data);
+    });
+  }, [org, livemode, days]);
+
+  if (!data) {
+    return <div className="text-sm opacity-75">Loading overview...</div>;
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-3xl font-bold">
+          Akwaaba, <span className="font-accent">{org?.displayName}</span>
+        </h1>
+        <p className="text-sm opacity-75">
+          Today&apos;s volume: <MoneyText minor={data.today.volume_minor} className="font-semibold" /> ·{' '}
+          {data.today.successful_count}/{data.today.attempted_count} succeeded ({data.today.success_rate_pct}%)
+        </p>
+      </div>
+
+      {/* Balances */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <SikaCard>
+          <p className="text-xs font-semibold uppercase opacity-70">Available Balance</p>
+          <p className="text-2xl font-bold mt-1" style={{ color: '#0F3D2E' }}>
+            <MoneyText minor={data.balances.available.availableMinor} />
+          </p>
+        </SikaCard>
+        <SikaCard>
+          <p className="text-xs font-semibold uppercase opacity-70">Pending Settlement</p>
+          <p className="text-2xl font-bold mt-1" style={{ color: '#23305C' }}>
+            <MoneyText minor={data.balances.pending.availableMinor} />
+          </p>
+        </SikaCard>
+        <SikaCard>
+          <p className="text-xs font-semibold uppercase opacity-70">Reserve</p>
+          <p className="text-2xl font-bold mt-1" style={{ color: '#B4442B' }}>
+            <MoneyText minor={data.balances.reserve.availableMinor} />
+          </p>
+        </SikaCard>
+      </div>
+
+      {/* Merchant Analytics Charts */}
+      {data.charts && (
+        <MerchantCharts charts={data.charts} days={days} onDaysChange={setDays} livemode={livemode} />
+      )}
+
+      {/* Recent Payments */}
+      <SikaCard>
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-base font-bold">Recent Payments</h2>
+          <Link href="/dashboard/payments" className="text-sm font-semibold underline min-h-[44px] flex items-center">
+            View all
+          </Link>
+        </div>
+        {data.recentPayments.length === 0 ? (
+          <p className="text-sm opacity-70">No payments yet.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <thead>
+                <tr className="border-b opacity-70" style={{ borderColor: '#DDD2BE' }}>
+                  <th className="py-2 pr-3">Reference</th>
+                  <th className="py-2 pr-3">Customer</th>
+                  <th className="py-2 pr-3">Rail</th>
+                  <th className="py-2 pr-3">Amount</th>
+                  <th className="py-2">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.recentPayments.map((p) => (
+                  <tr key={p.id} className="border-b last:border-b-0" style={{ borderColor: '#DDD2BE' }}>
+                    <td className="py-2.5 pr-3 font-mono font-semibold">
+                      <Link href={`/dashboard/payments/${p.reference}`} className="underline">
+                        {p.reference}
+                      </Link>
+                    </td>
+                    <td className="py-2.5 pr-3">{p.payer_name_resolved ?? '—'}</td>
+                    <td className="py-2.5 pr-3 uppercase">{p.rail.replace('_', ' ')}</td>
+                    <td className="py-2.5 pr-3 font-semibold">{formatMinor(p.amount_minor)}</td>
+                    <td className="py-2.5 font-semibold capitalize">{p.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </SikaCard>
+    </div>
+  );
+}

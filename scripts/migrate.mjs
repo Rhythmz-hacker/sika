@@ -7,9 +7,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const migrationsDir = path.resolve(__dirname, '../migrations');
 
 const databaseUrl =
-  process.env.MIGRATION_DATABASE_URL ??
-  process.env.DATABASE_URL ??
-  'postgresql://sika:sika_dev_password@localhost:5432/sika';
+  process.env.NODE_ENV === 'production'
+    ? process.env.MIGRATION_DATABASE_URL
+    : (process.env.MIGRATION_DATABASE_URL ??
+      process.env.DATABASE_URL ??
+      'postgresql://sika:sika_dev_password@localhost:5432/sika');
+
+if (!databaseUrl) {
+  console.error('FATAL: MIGRATION_DATABASE_URL is required in production');
+  process.exit(1);
+}
 
 async function main() {
   const client = new pg.Client({ connectionString: databaseUrl });
