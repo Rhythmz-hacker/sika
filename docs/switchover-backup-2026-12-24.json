@@ -1,0 +1,72 @@
+[
+  {
+    "name": "sika-api",
+    "uuid": "va22mkcjfgj0shxjkvlgvq3q",
+    "fqdn": "https://api.sika.munpesa.com,https://api-sika.4.245.16.85.sslip.io",
+    "status": "running:healthy",
+    "build_pack": "dockerfile",
+    "is_auto_deploy_enabled": true,
+    "docker_registry_image_name": null,
+    "docker_registry_image_tag": null
+  },
+  {
+    "name": "sika-api-img",
+    "uuid": "ctwvd3rd9ngprdueb5clajd2",
+    "fqdn": "https://api-sika-new.4.245.16.85.sslip.io",
+    "status": "running:healthy",
+    "build_pack": "dockerimage",
+    "is_auto_deploy_enabled": true,
+    "docker_registry_image_name": "ghcr.io/rhythmz-hacker/sika-api",
+    "docker_registry_image_tag": "sha-f09c954"
+  },
+  {
+    "name": "sika-migrate-img",
+    "uuid": "bglocbm6gvj5srvnwhrzlyho",
+    "fqdn": null,
+    "status": "restarting:unknown",
+    "build_pack": "dockerimage",
+    "is_auto_deploy_enabled": true,
+    "docker_registry_image_name": "ghcr.io/rhythmz-hacker/sika-api",
+    "docker_registry_image_tag": "sha-f09c954"
+  },
+  {
+    "name": "sika-web",
+    "uuid": "olgx3xostx83vrvrh3vwpij0",
+    "fqdn": "https://sika.munpesa.com,https://sika.4.245.16.85.sslip.io",
+    "status": "running:healthy",
+    "build_pack": "dockerfile",
+    "is_auto_deploy_enabled": true,
+    "docker_registry_image_name": null,
+    "docker_registry_image_tag": null
+  },
+  {
+    "name": "sika-web-img",
+    "uuid": "7sa40w9xpkadygfye4cqbuzb",
+    "fqdn": "https://sika-new.4.245.16.85.sslip.io",
+    "status": "running:healthy",
+    "build_pack": "dockerimage",
+    "is_auto_deploy_enabled": true,
+    "docker_registry_image_name": "ghcr.io/rhythmz-hacker/sika-web",
+    "docker_registry_image_tag": "sha-f09c954"
+  },
+  {
+    "name": "sika-worker",
+    "uuid": "dpxl9idq3tqkufwkzlyuk5ak",
+    "fqdn": null,
+    "status": "running:unknown",
+    "build_pack": "dockerfile",
+    "is_auto_deploy_enabled": true,
+    "docker_registry_image_name": null,
+    "docker_registry_image_tag": null
+  },
+  {
+    "name": "sika-worker-img",
+    "uuid": "sazzf22oghi8egslg89p0wf7",
+    "fqdn": "http://sazzf22oghi8egslg89p0wf7.4.245.16.85.sslip.io",
+    "status": "running:unknown",
+    "build_pack": "dockerimage",
+    "is_auto_deploy_enabled": true,
+    "docker_registry_image_name": "ghcr.io/rhythmz-hacker/sika-worker",
+    "docker_registry_image_tag": "sha-f09c954"
+  }
+]

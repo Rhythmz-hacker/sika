@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module.js';
 import { LedgerModule } from '../ledger/ledger.module.js';
 import { OpsModule } from '../ops/ops.module.js';
+import { PaymentsModule } from '../payments/payments.module.js';
 import { StorageModule } from '../storage/storage.module.js';
 import { ControlController } from './control.controller.js';
 import { ControlFinanceService } from './control-finance.service.js';
@@ -14,7 +15,7 @@ import { ControlWalletsSusuService } from './control-wallets-susu.service.js';
 import { StaffInviteController } from './staff-invite.controller.js';
 
 @Module({
-  imports: [AuthModule, LedgerModule, StorageModule, OpsModule],
+  imports: [AuthModule, LedgerModule, StorageModule, OpsModule, PaymentsModule],
   controllers: [ControlController, StaffInviteController],
   providers: [
     ControlService,

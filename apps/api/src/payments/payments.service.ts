@@ -11,8 +11,11 @@ import { LedgerService, withTransaction } from '@sika/ledger';
 import {
   PaystackAdapter,
   SandboxAggregatorAdapter,
+  SecondarySandboxAdapter,
+  type InitiateCollectionResult,
   type PaymentProviderAdapter,
 } from '@sika/providers';
+import { CircuitBreakerService } from './circuit-breaker.service.js';
 import {
   assertPositiveMinor,
   calculateFeeMinor,
@@ -47,15 +50,23 @@ export class PaymentsService {
     @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
     @Inject(LedgerService) private readonly ledger: LedgerService,
+    @Inject(CircuitBreakerService) private readonly breaker: CircuitBreakerService,
   ) {
     const sandbox = new SandboxAggregatorAdapter();
+    const secondary = new SecondarySandboxAdapter();
     const paystack = new PaystackAdapter({ secretKey: this.config.paystackSecretKey });
     this.adapters = new Map<string, PaymentProviderAdapter>([
       ['SandboxAggregatorAdapter', sandbox],
       ['sandbox_aggregator', sandbox],
+      ['SecondarySandboxAdapter', secondary],
+      ['sandbox_secondary', secondary],
       ['PaystackAdapter', paystack],
       ['paystack', paystack],
     ]);
+  }
+
+  setAdapterOverride(codeOrClass: string, adapter: PaymentProviderAdapter): void {
+    this.adapters.set(codeOrClass, adapter);
   }
 
   private getAdapter(adapterClassOrCode: string): PaymentProviderAdapter {
@@ -123,26 +134,69 @@ export class PaymentsService {
       throw new BadRequestException('cardToken is required for card rails');
     }
 
-    // 1. Pick provider from routing_rules
-    const routeRes = await this.pool.query(
-      `SELECT rr.id AS routing_rule_id, p.id AS provider_id, p.code AS provider_code, p.adapter_class
+    // 1. Pick healthy provider candidates from routing_rules (weighted traffic_percent + priority fallback + breaker check)
+    const routeRes = await this.pool.query<{
+      routing_rule_id: string;
+      provider_id: string;
+      provider_code: string;
+      adapter_class: string;
+      priority: number;
+      traffic_percent: number;
+    }>(
+      `SELECT rr.id AS routing_rule_id, p.id AS provider_id, p.code AS provider_code, p.adapter_class,
+              rr.priority, rr.traffic_percent
        FROM sika.routing_rules rr
        JOIN sika.providers p ON p.id = rr.provider_id
        JOIN sika.provider_rails pr ON pr.provider_id = rr.provider_id AND pr.rail = rr.rail
        WHERE rr.rail = $1 AND rr.livemode = $2 AND rr.active = true AND p.active = true AND pr.active = true AND pr.supports_collect = true
-       ORDER BY rr.priority ASC
-       LIMIT 1`,
+       ORDER BY rr.priority ASC, rr.traffic_percent DESC`,
       [input.rail, ctx.livemode],
     );
-    if (routeRes.rowCount === 0) {
-      throw new UnprocessableEntityException(`No active route for rail ${input.rail}`);
+
+    const healthyCandidates: Array<(typeof routeRes.rows)[number] & { breakerState: string }> = [];
+    for (const row of routeRes.rows) {
+      // PaystackAdapter stays test-only (livemode=false) until enabled
+      if (ctx.livemode && row.adapter_class === 'PaystackAdapter') {
+        continue;
+      }
+      const gate = await this.breaker.canAttempt(row.provider_id, row.provider_code, input.rail);
+      if (gate.allowed) {
+        healthyCandidates.push({ ...row, breakerState: gate.state });
+      }
     }
-    const route = routeRes.rows[0]!;
-    const adapter = this.getAdapter(route.adapter_class as string);
+
+    if (healthyCandidates.length === 0) {
+      throw new UnprocessableEntityException(`No healthy route for rail ${input.rail}`);
+    }
+
+    // Weighted selection among the highest-priority tier with traffic_percent > 0, else strict priority order
+    const topPriority = healthyCandidates[0]!.priority;
+    const topTier = healthyCandidates.filter((c) => c.priority === topPriority && c.traffic_percent > 0);
+    let orderedCandidates = [...healthyCandidates];
+    let routingReason = 'highest_priority_healthy';
+    if (topTier.length > 1) {
+      const totalWeight = topTier.reduce((acc, c) => acc + c.traffic_percent, 0);
+      let roll = Math.random() * totalWeight;
+      let chosen = topTier[0]!;
+      for (const c of topTier) {
+        roll -= c.traffic_percent;
+        if (roll <= 0) {
+          chosen = c;
+          break;
+        }
+      }
+      orderedCandidates = [chosen, ...healthyCandidates.filter((c) => c.routing_rule_id !== chosen.routing_rule_id)];
+      routingReason = `weighted_split_${chosen.traffic_percent}pct`;
+    } else if (healthyCandidates[0]!.provider_code !== routeRes.rows[0]?.provider_code) {
+      routingReason = 'primary_breaker_open_or_restricted';
+    }
+
+    const primaryRoute = orderedCandidates[0]!;
+    const primaryAdapter = this.getAdapter(primaryRoute.adapter_class);
 
     // 2. Account holder name lookup before payment
     const identifier = payerPhoneE164 ?? input.cardToken!;
-    const nameRes = await adapter.resolveAccountName(input.rail, identifier);
+    const nameRes = await primaryAdapter.resolveAccountName(input.rail, identifier);
 
     // 3. Fee calculation from pricing_rules (round half up to nearest pesewa, min & cap)
     const feeRes = await this.pool.query(
@@ -240,22 +294,152 @@ export class PaymentsService {
            (payment_id, attempt_number, provider_id, routing_rule_id, status)
          VALUES ($1, 1, $2, $3, 'sent')
          RETURNING id`,
-        [payment.id, route.provider_id, route.routing_rule_id],
+        [payment.id, primaryRoute.provider_id, primaryRoute.routing_rule_id],
       );
 
       return { payment, attemptId: attemptRes.rows[0]!.id as string };
     });
 
-    // Call provider adapter outside DB transaction
-    const providerResult = await adapter.initiateCollection({
-      paymentReference: reference,
-      amountMinor,
-      currency,
-      rail: input.rail,
-      payerPhoneE164,
-      cardToken: input.cardToken ?? null,
-      description: input.description ?? null,
-    });
+    // Call provider adapter outside DB transaction with safe failover
+    let chosenRoute = primaryRoute;
+    let activeAttemptId = created.attemptId;
+    let fallbackUsed = false;
+    const candidatesTried: Array<{ providerCode: string; outcome: string }> = [];
+    let providerResult: InitiateCollectionResult;
+    let uncertainStayWithFirst = false;
+
+    const callCandidate = async (
+      route: (typeof orderedCandidates)[number],
+      attemptRef: string,
+    ): Promise<{ res?: InitiateCollectionResult; confirmedFailed: boolean; uncertain: boolean; errMsg?: string }> => {
+      const adp = this.getAdapter(route.adapter_class);
+      try {
+        const res = await adp.initiateCollection({
+          paymentReference: attemptRef,
+          amountMinor,
+          currency,
+          rail: input.rail,
+          payerPhoneE164,
+          cardToken: input.cardToken ?? null,
+          description: input.description ?? null,
+        });
+        if (res.status === 'failed') {
+          const code = (res.providerStatusCode || '').toUpperCase();
+          const isInfraFailure =
+            code === 'PROVIDER_ERROR' ||
+            code === 'PROVIDER_UNAVAILABLE' ||
+            code === 'TIMEOUT' ||
+            code === 'GATEWAY_ERROR' ||
+            code === 'SYSTEM_ERROR';
+          if (isInfraFailure) {
+            await this.breaker.recordFailure(route.provider_id, route.provider_code, input.rail, res.providerMessage || code);
+            return { res, confirmedFailed: true, uncertain: false };
+          }
+          // Customer decline (e.g. DECLINED, INSUFFICIENT_FUNDS, WRONG_PIN): do NOT trip breaker or fail over
+          await this.breaker.recordSuccess(route.provider_id, route.provider_code, input.rail);
+          return { res, confirmedFailed: false, uncertain: false };
+        }
+        await this.breaker.recordSuccess(route.provider_id, route.provider_code, input.rail);
+        return { res, confirmedFailed: false, uncertain: false };
+      } catch (err) {
+        const errMsg = (err as Error).message || 'provider_timeout';
+        await this.breaker.recordFailure(route.provider_id, route.provider_code, input.rail, errMsg);
+        // Failover safety: queryTransaction before ever trying a second provider
+        try {
+          const q = await adp.queryTransaction(attemptRef);
+          if (q.status === 'failed') {
+            return { confirmedFailed: true, uncertain: false, errMsg };
+          }
+          // pending or unknown -> stay with first provider
+          return { confirmedFailed: false, uncertain: true, errMsg };
+        } catch {
+          // queryTransaction unreachable -> stay with first provider
+          return { confirmedFailed: false, uncertain: true, errMsg };
+        }
+      }
+    };
+
+    const firstCall = await callCandidate(primaryRoute, reference);
+    if (firstCall.res && !firstCall.confirmedFailed) {
+      providerResult = firstCall.res;
+      candidatesTried.push({ providerCode: primaryRoute.provider_code, outcome: firstCall.res.status });
+    } else if (firstCall.confirmedFailed && orderedCandidates.length > 1) {
+      candidatesTried.push({ providerCode: primaryRoute.provider_code, outcome: 'confirmed_failed' });
+      // Mark attempt 1 failed before creating attempt 2 on fallback provider with attempt-scoped reference
+      await this.pool.query(
+        `UPDATE payment_attempts
+         SET provider_reference = COALESCE($1, provider_reference),
+             status = 'failed',
+             provider_status_code = $2,
+             provider_message = $3,
+             completed_at = now()
+         WHERE id = $4`,
+        [
+          firstCall.res?.providerReference ?? null,
+          firstCall.res?.providerStatusCode ?? 'PROVIDER_ERROR',
+          firstCall.res?.providerMessage ?? firstCall.errMsg ?? 'Primary provider failed',
+          created.attemptId,
+        ],
+      );
+
+      const fallbackRoute = orderedCandidates[1]!;
+      const att2Res = await this.pool.query<{ id: string }>(
+        `INSERT INTO payment_attempts
+           (payment_id, attempt_number, provider_id, routing_rule_id, status)
+         VALUES ($1, 2, $2, $3, 'sent')
+         RETURNING id`,
+        [created.payment.id, fallbackRoute.provider_id, fallbackRoute.routing_rule_id],
+      );
+      activeAttemptId = att2Res.rows[0]!.id;
+      chosenRoute = fallbackRoute;
+      fallbackUsed = true;
+      routingReason = `failover_from_${primaryRoute.provider_code}`;
+
+      const secondCall = await callCandidate(fallbackRoute, `${reference}-a2`);
+      if (secondCall.res) {
+        providerResult = secondCall.res;
+        candidatesTried.push({ providerCode: fallbackRoute.provider_code, outcome: secondCall.res.status });
+      } else {
+        uncertainStayWithFirst = true;
+        providerResult = {
+          providerReference: `${reference}-a2`,
+          status: 'pending',
+          providerStatusCode: 'UNCERTAIN_TIMEOUT',
+          providerMessage: secondCall.errMsg ?? 'Awaiting sweeper verification',
+          latencyMs: 0,
+          costMinor: 0n,
+        };
+        candidatesTried.push({ providerCode: fallbackRoute.provider_code, outcome: 'uncertain_pending' });
+      }
+    } else if (firstCall.res) {
+      providerResult = firstCall.res;
+      candidatesTried.push({ providerCode: primaryRoute.provider_code, outcome: firstCall.res.status });
+    } else {
+      // Timeout/unknown on first provider with no confirmed failure -> stay with first provider
+      uncertainStayWithFirst = firstCall.uncertain;
+      candidatesTried.push({
+        providerCode: primaryRoute.provider_code,
+        outcome: firstCall.uncertain ? 'uncertain_stay_pending' : 'failed',
+      });
+      providerResult = {
+        providerReference: reference,
+        status: firstCall.uncertain ? 'pending' : 'failed',
+        providerStatusCode: firstCall.uncertain ? 'UNCERTAIN_TIMEOUT' : 'PROVIDER_ERROR',
+        providerMessage: firstCall.errMsg ?? 'Provider call failed',
+        latencyMs: 0,
+        costMinor: 0n,
+      };
+    }
+
+    const routingDecision = {
+      providerCode: chosenRoute.provider_code,
+      providerId: chosenRoute.provider_id,
+      routingRuleId: chosenRoute.routing_rule_id,
+      reason: routingReason,
+      fallbackUsed,
+      uncertainStayWithFirst,
+      candidatesTried,
+    };
 
     const finalPayment = await withTransaction(this.pool, async (client) => {
       await client.query(
@@ -275,7 +459,7 @@ export class PaymentsService {
           providerResult.providerMessage,
           providerResult.latencyMs,
           providerResult.costMinor.toString(),
-          created.attemptId,
+          activeAttemptId,
         ],
       );
 
@@ -284,13 +468,15 @@ export class PaymentsService {
         `UPDATE payments
          SET status = $1,
              failure_code = $2,
-             failure_message = $3
-         WHERE id = $4
+             failure_message = $3,
+             routing_decision = $4::jsonb
+         WHERE id = $5
          RETURNING *`,
         [
           nextStatus,
           providerResult.status === 'failed' ? providerResult.providerStatusCode.toLowerCase() : null,
           providerResult.status === 'failed' ? providerResult.providerMessage : null,
+          JSON.stringify(routingDecision),
           created.payment.id,
         ],
       );
@@ -1051,6 +1237,7 @@ export class PaymentsService {
       failureMessage: (row.failure_message as string | null) ?? null,
       payerPhoneE164: (row.payer_phone_e164 as string | null) ?? null,
       payerNameResolved: (row.payer_name_resolved as string | null) ?? null,
+      routingDecision: (row.routing_decision as Record<string, unknown> | null) ?? null,
       expiresAt: row.expires_at,
       succeededAt: row.succeeded_at,
       createdAt: row.created_at,

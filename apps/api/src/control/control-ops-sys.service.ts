@@ -11,6 +11,7 @@ import { Redis } from 'ioredis';
 import { withTransaction } from '@sika/ledger';
 import { listEmailTemplates, maskEmailForSupport } from '@sika/notifications';
 import { PG_POOL } from '../database/database.module.js';
+import { CircuitBreakerService } from '../payments/circuit-breaker.service.js';
 import { REDIS_CLIENT } from '../redis/redis.module.js';
 
 @Injectable()
@@ -18,16 +19,17 @@ export class ControlOpsSysService {
   constructor(
     @Inject(PG_POOL) private readonly pool: pg.Pool,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    @Inject(CircuitBreakerService) private readonly breaker: CircuitBreakerService,
   ) {}
 
   // ---- Step 8: Providers & Routing ----
   async getProvidersAndRouting() {
-    const [providers, routingRules, credentials, incidents] = await Promise.all([
+    const [providers, routingRules, credentials, incidents, methodBreakers] = await Promise.all([
       this.pool.query(`SELECT id, code, name, active, created_at FROM sika.providers ORDER BY code ASC`),
       this.pool.query(
-        `SELECT rr.id, rr.rail, rr.provider_id, p.code AS provider_code, rr.priority, rr.traffic_percent, rr.active
+        `SELECT rr.id, rr.rail::text AS rail, rr.livemode, rr.provider_id, p.code AS provider_code, rr.priority, rr.traffic_percent, rr.active
          FROM sika.routing_rules rr JOIN sika.providers p ON p.id = rr.provider_id
-         ORDER BY rr.rail ASC, rr.priority ASC`,
+         ORDER BY rr.rail ASC, rr.livemode ASC, rr.priority ASC`,
       ),
       this.pool.query(
         `SELECT pc.id, pc.provider_id, p.code AS provider_code, pc.livemode, pc.kms_key_id AS label, pc.rotated_at
@@ -41,13 +43,19 @@ export class ControlOpsSysService {
          FROM sika.provider_incidents pi JOIN sika.providers p ON p.id = pi.provider_id
          ORDER BY pi.started_at DESC LIMIT 30`,
       ),
+      this.breaker.listStatesAndEvents(),
     ]);
     return {
       providers: providers.rows,
       routingRules: routingRules.rows,
       credentials: credentials.rows,
       incidents: incidents.rows,
+      methodBreakers,
     };
+  }
+
+  async resetMethodBreaker(providerId: string, rail: string, staffUserId: string, reason: string) {
+    return this.breaker.manualReset(providerId, rail, staffUserId, reason);
   }
 
   async updateRoutingRule(

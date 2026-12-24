@@ -19,6 +19,12 @@ interface TxnPaymentRow {
 
 interface PaymentTimeline {
   payment: { id: string; reference: string; amount_minor: string; status: string; rail: string; merchant_name: string };
+  routingDecision?: {
+    providerCode?: string;
+    reason?: string;
+    fallbackUsed?: boolean;
+    uncertainStayWithFirst?: boolean;
+  } | null;
   statusHistory: Array<{ id: number; from_status: string | null; to_status: string; reason: string | null; created_at: string }>;
   attempts: Array<{ id: string; attempt_number: number; provider_name: string; status: string; provider_reference: string | null }>;
   callbacks: Array<{ id: number; provider_reference: string | null; signature_valid: boolean; received_at: string }>;
@@ -119,6 +125,15 @@ export function ControlTransactionsPanel({ platformRole }: { platformRole?: stri
               </button>
             )}
           </div>
+          {timeline.routingDecision && (
+            <div className="mt-2 p-2.5 rounded-xl border bg-white/70 text-xs" style={{ borderColor: '#E5DAC6' }}>
+              <span className="font-bold">Routing decision:</span>{' '}
+              <span className="font-mono">{timeline.routingDecision.providerCode ?? '—'}</span>
+              {timeline.routingDecision.fallbackUsed ? ' · failover' : ''}
+              {timeline.routingDecision.uncertainStayWithFirst ? ' · held on primary (uncertain)' : ''}
+              {timeline.routingDecision.reason ? ` — ${timeline.routingDecision.reason}` : ''}
+            </div>
+          )}
           <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
             <div>
               <p className="font-bold mb-1">Status History ({timeline.statusHistory.length})</p>

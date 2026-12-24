@@ -188,16 +188,18 @@ describe('WorkerService (Phase 6 integration)', () => {
         `SK-QEXP-2-${Math.floor(1000 + Math.random() * 8999)}`,
       ],
     );
+    const okRef = `SBX-OK-${Date.now()}`;
+    const downRef = `SBX-DOWN-${Date.now()}`;
     await appPool.query(
       `INSERT INTO sika.payment_attempts (payment_id, attempt_number, provider_id, provider_reference, status)
-       VALUES ($1, 1, $2, 'SBX-OK-1', 'pending'), ($3, 1, $2, 'SBX-DOWN-1', 'pending')`,
-      [pSuccId, providerId, pUnreachId],
+       VALUES ($1, 1, $2, $3, 'pending'), ($4, 1, $2, $5, 'pending')`,
+      [pSuccId, providerId, okRef, pUnreachId, downRef],
     );
 
     const mockAdapter = {
       code: 'sandbox_aggregator',
       queryTransaction: async (ref: string) => {
-        if (ref === 'SBX-OK-1') return { providerReference: ref, status: 'succeeded' as const };
+        if (ref === okRef) return { providerReference: ref, status: 'succeeded' as const };
         throw new Error('ECONNREFUSED provider unreachable');
       },
     } as never;

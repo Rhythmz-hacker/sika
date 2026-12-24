@@ -110,6 +110,7 @@ export class ControlTransactionsService {
 
     return {
       payment: payRes.rows[0],
+      routingDecision: (payRes.rows[0] as { routing_decision?: unknown })?.routing_decision ?? null,
       statusHistory: historyRes.rows,
       attempts: attemptsRes.rows,
       callbacks: callbacksRes.rows,

@@ -211,9 +211,45 @@ export function ControlWalletsSusuPanel({ platformRole }: { platformRole?: strin
 export function ControlProvidersSystemPanel() {
   const [prov, setProv] = useState<{
     providers: Array<{ id: string; code: string; name: string; active: boolean }>;
-    routingRules: Array<{ id: string; rail: string; provider_code: string; priority: number; active: boolean }>;
-    incidents: Array<{ id: string; provider_code: string; title: string; status: string }>;
+    routingRules: Array<{
+      id: string;
+      rail: string;
+      livemode: boolean;
+      provider_id: string;
+      provider_code: string;
+      priority: number;
+      traffic_percent: number;
+      active: boolean;
+    }>;
+    incidents: Array<{ id: string; provider_code: string; title: string; severity?: string; status: string }>;
+    methodBreakers?: {
+      states: Array<{
+        provider_id: string;
+        provider_code: string;
+        provider_name: string;
+        provider_active: boolean;
+        rail: string;
+        breakerState: 'closed' | 'open' | 'half_open';
+        failureCount: number;
+        cooldownUntil: number | null;
+      }>;
+      events: Array<{
+        id: number;
+        provider_code: string;
+        rail: string;
+        from_state: string;
+        to_state: string;
+        reason: string;
+        failure_count: number;
+        created_at: string;
+      }>;
+    };
   } | null>(null);
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [editPriority, setEditPriority] = useState('10');
+  const [editTraffic, setEditTraffic] = useState('100');
+  const [editActive, setEditActive] = useState(true);
+  const [editReason, setEditReason] = useState('Updated routing weights');
   const [sys, setSys] = useState<{
     services: { api: string; postgres: string; redis: string };
     worker?: { status: string; heartbeatAgeSeconds: number | null; lastHeartbeatAt: string | null };
@@ -259,6 +295,36 @@ export function ControlProvidersSystemPanel() {
     } else setError((res.data as { message?: string })?.message ?? 'Failed');
   }
 
+  async function resetMethodBreaker(providerId: string, rail: string) {
+    setError(null);
+    const res = await bffFetch(`/api/proxy/control/providers/${providerId}/rails/${rail}/breaker/reset`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: 'Manual reset from Sika Control' }),
+    });
+    if (res.ok) {
+      setNotice(`Breaker reset for ${rail}`);
+      void load();
+    } else setError((res.data as { message?: string })?.message ?? 'Failed');
+  }
+
+  async function saveRoutingRule(ruleId: string) {
+    setError(null);
+    const res = await bffFetch(`/api/proxy/control/providers/routing-rules/${ruleId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        priority: Number(editPriority),
+        trafficPercent: Number(editTraffic),
+        active: editActive,
+        reason: editReason || 'Updated routing rule',
+      }),
+    });
+    if (res.ok) {
+      setEditingRuleId(null);
+      setNotice('Routing rule updated');
+      void load();
+    } else setError((res.data as { message?: string })?.message ?? 'Failed');
+  }
+
   return (
     <div className="space-y-4">
       <h1 className="text-2xl font-bold">Providers, Routing &amp; System Health</h1>
@@ -291,19 +357,205 @@ export function ControlProvidersSystemPanel() {
         </div>
       )}
       {prov && (
-        <SikaCard>
-          <h2 className="text-lg font-bold mb-2">Providers &amp; Circuit Breakers</h2>
-          <div className="space-y-2">
-            {prov.providers.map((p) => (
-              <div key={p.id} className="p-3 rounded-xl border bg-white/70 flex items-center justify-between text-xs" style={{ borderColor: '#E5DAC6' }}>
-                <span><strong>{p.name}</strong> ({p.code}) · {p.active ? 'healthy' : 'breaker open'}</span>
-                <button type="button" onClick={() => toggleBreaker(p.id, !p.active)} className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold cursor-pointer" style={{ borderColor: '#DDD2BE' }}>
-                  {p.active ? 'Open Breaker' : 'Close Breaker'}
-                </button>
+        <>
+          <SikaCard>
+            <h2 className="text-lg font-bold mb-2">Providers &amp; Kill Switch</h2>
+            <div className="space-y-2">
+              {prov.providers.map((p) => (
+                <div key={p.id} className="p-3 rounded-xl border bg-white/70 flex items-center justify-between text-xs" style={{ borderColor: '#E5DAC6' }}>
+                  <span><strong>{p.name}</strong> ({p.code}) · {p.active ? 'healthy' : 'breaker open'}</span>
+                  <button type="button" onClick={() => toggleBreaker(p.id, !p.active)} className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold cursor-pointer" style={{ borderColor: '#DDD2BE' }}>
+                    {p.active ? 'Open Breaker' : 'Close Breaker'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </SikaCard>
+
+          <SikaCard>
+            <h2 className="text-lg font-bold mb-2">Per-Method Circuit Breakers</h2>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left border-b" style={{ borderColor: '#E5DAC6' }}>
+                    <th className="py-2 pr-3">Method</th>
+                    <th className="py-2 pr-3">Provider</th>
+                    <th className="py-2 pr-3">State</th>
+                    <th className="py-2 pr-3">Failures</th>
+                    <th className="py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(prov.methodBreakers?.states ?? []).map((b) => (
+                    <tr key={`${b.provider_id}-${b.rail}`} className="border-b" style={{ borderColor: '#F0E7D8' }}>
+                      <td className="py-2 pr-3 font-mono">{b.rail}</td>
+                      <td className="py-2 pr-3 font-semibold">{b.provider_code}</td>
+                      <td className="py-2 pr-3">
+                        <span
+                          className="px-2 py-0.5 rounded-full font-semibold"
+                          style={{
+                            backgroundColor:
+                              b.breakerState === 'closed'
+                                ? 'rgba(15,61,46,0.12)'
+                                : b.breakerState === 'half_open'
+                                  ? 'rgba(226,167,46,0.2)'
+                                  : 'rgba(180,68,43,0.15)',
+                            color: b.breakerState === 'closed' ? '#0F3D2E' : b.breakerState === 'half_open' ? '#7A5400' : '#B4442B',
+                          }}
+                        >
+                          {b.breakerState}
+                        </span>
+                      </td>
+                      <td className="py-2 pr-3">{b.failureCount}</td>
+                      <td className="py-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() => resetMethodBreaker(b.provider_id, b.rail)}
+                          className="min-h-[36px] px-3 rounded-xl border text-xs font-semibold cursor-pointer"
+                          style={{ borderColor: '#DDD2BE' }}
+                        >
+                          Reset
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {(prov.methodBreakers?.events ?? []).length > 0 && (
+              <div className="mt-3 pt-3 border-t text-xs space-y-1" style={{ borderColor: '#E5DAC6' }}>
+                <p className="font-semibold">Recent Breaker Transitions</p>
+                {(prov.methodBreakers?.events ?? []).slice(0, 6).map((ev) => (
+                  <p key={ev.id} className="opacity-80">
+                    <span className="font-mono">{ev.provider_code}/{ev.rail}</span>: {ev.from_state} → <strong>{ev.to_state}</strong> ({ev.reason})
+                  </p>
+                ))}
               </div>
-            ))}
-          </div>
-        </SikaCard>
+            )}
+          </SikaCard>
+
+          <SikaCard>
+            <h2 className="text-lg font-bold mb-2">Routing Rules</h2>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left border-b" style={{ borderColor: '#E5DAC6' }}>
+                    <th className="py-2 pr-3">Method</th>
+                    <th className="py-2 pr-3">Mode</th>
+                    <th className="py-2 pr-3">Provider</th>
+                    <th className="py-2 pr-3">Priority</th>
+                    <th className="py-2 pr-3">Weight %</th>
+                    <th className="py-2 pr-3">Status</th>
+                    <th className="py-2 text-right">Edit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {prov.routingRules.map((r) => (
+                    <tr key={r.id} className="border-b" style={{ borderColor: '#F0E7D8' }}>
+                      <td className="py-2 pr-3 font-mono">{r.rail}</td>
+                      <td className="py-2 pr-3">{r.livemode ? 'live' : 'test'}</td>
+                      <td className="py-2 pr-3 font-semibold">{r.provider_code}</td>
+                      <td className="py-2 pr-3">
+                        {editingRuleId === r.id ? (
+                          <input
+                            type="number"
+                            aria-label="Priority"
+                            value={editPriority}
+                            onChange={(e) => setEditPriority(e.target.value)}
+                            className="w-16 px-2 py-1 rounded border bg-white"
+                          />
+                        ) : (
+                          r.priority
+                        )}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {editingRuleId === r.id ? (
+                          <input
+                            type="number"
+                            aria-label="Traffic percent"
+                            value={editTraffic}
+                            onChange={(e) => setEditTraffic(e.target.value)}
+                            className="w-16 px-2 py-1 rounded border bg-white"
+                          />
+                        ) : (
+                          `${r.traffic_percent}%`
+                        )}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {editingRuleId === r.id ? (
+                          <label className="inline-flex items-center gap-1">
+                            <input type="checkbox" checked={editActive} onChange={(e) => setEditActive(e.target.checked)} />
+                            Active
+                          </label>
+                        ) : (
+                          r.active ? 'active' : 'disabled'
+                        )}
+                      </td>
+                      <td className="py-2 text-right">
+                        {editingRuleId === r.id ? (
+                          <div className="inline-flex items-center gap-1">
+                            <input
+                              type="text"
+                              aria-label="Reason"
+                              value={editReason}
+                              onChange={(e) => setEditReason(e.target.value)}
+                              className="w-32 px-2 py-1 rounded border bg-white"
+                              placeholder="Reason"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => saveRoutingRule(r.id)}
+                              className="min-h-[36px] px-2.5 rounded-xl bg-[#0F3D2E] text-white font-semibold cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingRuleId(null)}
+                              className="min-h-[36px] px-2.5 rounded-xl border cursor-pointer"
+                              style={{ borderColor: '#DDD2BE' }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingRuleId(r.id);
+                              setEditPriority(String(r.priority));
+                              setEditTraffic(String(r.traffic_percent));
+                              setEditActive(r.active);
+                              setEditReason('Updated routing weights');
+                            }}
+                            className="min-h-[36px] px-3 rounded-xl border font-semibold cursor-pointer"
+                            style={{ borderColor: '#DDD2BE' }}
+                          >
+                            Edit
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </SikaCard>
+
+          {prov.incidents.length > 0 && (
+            <SikaCard>
+              <h2 className="text-lg font-bold mb-2">Provider Alerts &amp; Incidents</h2>
+              <div className="space-y-1.5 text-xs">
+                {prov.incidents.slice(0, 8).map((inc) => (
+                  <div key={inc.id} className="p-2 rounded-lg border flex items-center justify-between" style={{ borderColor: '#E5DAC6' }}>
+                    <span><strong>{inc.provider_code}</strong>: {inc.title}</span>
+                    <span className="font-mono uppercase">{inc.status}</span>
+                  </div>
+                ))}
+              </div>
+            </SikaCard>
+          )}
+        </>
       )}
     </div>
   );

@@ -492,6 +492,18 @@ export class ControlController {
     return this.opsSys.toggleCircuitBreaker(providerId, user.userId, body.active, body.reason);
   }
 
+  @Post('providers/:providerId/rails/:rail/breaker/reset')
+  @HttpCode(200)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  resetMethodBreaker(
+    @Param('providerId') providerId: string,
+    @Param('rail') rail: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() body: { reason: string },
+  ) {
+    return this.opsSys.resetMethodBreaker(providerId, rail, user.userId, body.reason);
+  }
+
   @Get('developers/traffic')
   @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
   getDeveloperTraffic() {
