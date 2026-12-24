@@ -44,8 +44,8 @@ async function bootstrap() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 
-  await app.listen(config.port);
-  console.log(`Sika API listening on port ${config.port}`);
+  await app.listen(config.port, '0.0.0.0');
+  console.log(`Sika API listening on 0.0.0.0:${config.port}`);
 }
 
 bootstrap().catch((err) => {

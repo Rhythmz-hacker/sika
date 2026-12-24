@@ -57,6 +57,6 @@ USER sika
 EXPOSE 4000
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
-  CMD wget -qO- "http://127.0.0.1:${PORT:-4000}/health" >/dev/null || exit 1
+  CMD sh -c 'if [ "$SIKA_ROLE" = "migrate" ]; then test -f /tmp/migrated; else wget -qO- "http://127.0.0.1:${PORT:-4000}/health" >/dev/null || exit 1; fi'
 
-CMD ["sh", "-c", "if [ \"$SIKA_ROLE\" = \"migrate\" ]; then exec node scripts/migrate.mjs; else exec node dist/main.js; fi"]
+CMD ["sh", "-c", "if [ \"$SIKA_ROLE\" = \"migrate\" ]; then rm -f /tmp/migrated && node scripts/migrate.mjs && touch /tmp/migrated && trap 'exit 0' TERM INT && while :; do sleep 3600 & wait $!; done; else exec node dist/main.js; fi"]
