@@ -8,3 +8,9 @@ export const SIKA_COLORS = {
   cardBg: '#FBF7F0',
   border: '#DDD2BE',
 } as const;
+
+export const SIKA_CHART_THEME = {
+  axisTick: { fontSize: 12, fill: '#14201B' },
+  legendStyle: { fontSize: 12, color: '#14201B' },
+  gridStroke: '#E6DAC6',
+} as const;

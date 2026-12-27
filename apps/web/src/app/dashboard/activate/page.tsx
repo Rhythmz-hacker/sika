@@ -239,10 +239,16 @@ export default function ActivateAccountPage() {
                     </p>
                   )}
                 </div>
-                <label className="min-h-[44px] px-3 rounded-xl border flex items-center text-xs font-semibold cursor-pointer bg-white" style={{ borderColor: '#DDD2BE' }}>
+                <label
+                  htmlFor={`kyc-upload-${item.docType}`}
+                  className="min-h-[44px] min-w-[44px] px-4 py-2 rounded-xl border flex items-center justify-center text-sm font-semibold cursor-pointer bg-white"
+                  style={{ borderColor: '#DDD2BE' }}
+                >
                   <span>Upload JPG/PNG/PDF</span>
                   <input
+                    id={`kyc-upload-${item.docType}`}
                     type="file"
+                    aria-label={`Upload ${item.label}`}
                     accept=".jpg,.jpeg,.png,.pdf"
                     className="sr-only"
                     onChange={(e) => uploadDoc(item.docType, e)}

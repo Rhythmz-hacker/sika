@@ -16,7 +16,7 @@ import {
   YAxis,
 } from 'recharts';
 import { formatMinor } from '@sika/shared/money';
-import { AdinkraDiamond, KenteStripe, MoneyText, SikaButton, SikaCard } from '@sika/ui';
+import { AdinkraDiamond, KenteStripe, MoneyText, SIKA_CHART_THEME, SikaButton, SikaCard } from '@sika/ui';
 import { ControlFinancePanel, ControlTransactionsPanel } from '@/components/control-txns-finance';
 import {
   ControlProvidersSystemPanel,
@@ -492,8 +492,8 @@ export default function SikaControlPage() {
                         }))}
                       >
                         <CartesianGrid strokeDasharray="3 3" stroke="#E5DAC6" />
-                        <XAxis dataKey="day" tick={{ fontSize: 11 }} />
-                        <YAxis tick={{ fontSize: 11 }} />
+                        <XAxis dataKey="day" tick={SIKA_CHART_THEME.axisTick} />
+                        <YAxis tick={SIKA_CHART_THEME.axisTick} />
                         <Tooltip formatter={(v) => formatMinor(Math.round(Number(v) * 100))} />
                         <Bar dataKey="moneyIn" name="Money in" fill="#0F3D2E" />
                         <Bar dataKey="moneyOut" name="Money out" fill="#D55E00" />

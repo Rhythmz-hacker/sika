@@ -91,6 +91,29 @@ export function SikaCard({
   );
 }
 
+export function SikaContainer({
+  children,
+  maxWidth = 'default',
+  className = '',
+  ...props
+}: HTMLAttributes<HTMLDivElement> & {
+  children: ReactNode;
+  maxWidth?: 'narrow' | 'default' | 'wide';
+  className?: string;
+}) {
+  const widthClass =
+    maxWidth === 'narrow'
+      ? 'max-w-lg'
+      : maxWidth === 'wide'
+        ? 'max-w-7xl'
+        : 'max-w-6xl';
+  return (
+    <div {...props} className={`w-full mx-auto px-4 sm:px-6 lg:px-8 ${widthClass} ${className}`}>
+      {children}
+    </div>
+  );
+}
+
 export function SikaButton({
   children,
   variant = 'primary',

@@ -19,7 +19,7 @@ import {
   YAxis,
 } from 'recharts';
 import { formatMinor } from '@sika/shared/money';
-import { SikaCard } from '@sika/ui';
+import { SIKA_CHART_THEME, SikaCard } from '@sika/ui';
 
 export interface DashboardChartsData {
   days: 7 | 30 | 90;
@@ -182,8 +182,8 @@ export function MerchantCharts({
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={moneyInOutData}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#E5DAC6" />
-                <XAxis dataKey="day" tick={{ fontSize: 11, fill: '#14201B' }} />
-                <YAxis tick={{ fontSize: 11, fill: '#14201B' }} />
+                <XAxis dataKey="day" tick={SIKA_CHART_THEME.axisTick} />
+                <YAxis tick={SIKA_CHART_THEME.axisTick} />
                 <Tooltip
                   formatter={(_val, name, item) => {
                     const p = item?.payload as { moneyInMinor: string; moneyOutMinor: string } | undefined;
@@ -320,8 +320,8 @@ export function MerchantCharts({
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={charts.successRate.series}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E5DAC6" />
-                    <XAxis dataKey="day" tick={{ fontSize: 11, fill: '#14201B' }} />
-                    <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 11, fill: '#14201B' }} />
+                    <XAxis dataKey="day" tick={SIKA_CHART_THEME.axisTick} />
+                    <YAxis domain={[0, 100]} unit="%" tick={SIKA_CHART_THEME.axisTick} />
                     <Tooltip
                       formatter={(val, _n, item) => {
                         const p = item?.payload as { succeeded: number; attempted: number } | undefined;
@@ -380,8 +380,8 @@ export function MerchantCharts({
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={payoutsData}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#E5DAC6" />
-                    <XAxis dataKey="day" tick={{ fontSize: 11, fill: '#14201B' }} />
-                    <YAxis tick={{ fontSize: 11, fill: '#14201B' }} />
+                    <XAxis dataKey="day" tick={SIKA_CHART_THEME.axisTick} />
+                    <YAxis tick={SIKA_CHART_THEME.axisTick} />
                     <Tooltip
                       formatter={(_v, _n, item) => {
                         const p = item?.payload as { amountMinor: string; count: number } | undefined;
@@ -433,8 +433,8 @@ export function MerchantCharts({
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={hoursData}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#E5DAC6" />
-                  <XAxis dataKey="label" interval={3} tick={{ fontSize: 11, fill: '#14201B' }} />
-                  <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#14201B' }} />
+                  <XAxis dataKey="label" interval={3} tick={SIKA_CHART_THEME.axisTick} />
+                  <YAxis allowDecimals={false} tick={SIKA_CHART_THEME.axisTick} />
                   <Tooltip
                     formatter={(val, _n, item) => {
                       const p = item?.payload as { volumeMinor: string } | undefined;
