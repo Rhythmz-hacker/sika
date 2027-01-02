@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { CURRENT_LEGAL_VERSIONS } from '@sika/shared/legal';
 import { KenteStripe, SikaCard } from '@sika/ui';
+import { SIKA_COMPANY } from '@/config/company';
 import { SikaFooter } from '@/components/sika-footer';
 
 export const metadata: Metadata = {
@@ -11,6 +12,7 @@ export const metadata: Metadata = {
 };
 
 export default function RefundsPage() {
+  const c = SIKA_COMPANY;
   return (
     <div className="min-h-[100dvh] flex flex-col" style={{ backgroundColor: '#F3EBDD', color: '#14201B' }}>
       <KenteStripe />
@@ -41,7 +43,13 @@ export default function RefundsPage() {
           <section className="space-y-1.5">
             <h2 className="text-lg font-bold">3. Debited but Unconfirmed Payments</h2>
             <p>
-              If your Mobile Money wallet was debited but the merchant did not receive confirmation, Sika automatically queries the network and either completes the payment or triggers reversal. If funds have not returned after 24 hours, contact <strong>[SUPPORT_EMAIL]</strong> with your phone number and transaction reference.
+              If your Mobile Money wallet was debited but the merchant did not receive confirmation, Sika automatically queries the network and either completes the payment or triggers reversal. If funds have not returned after 24 hours, contact{' '}
+              {c.supportEmail ? (
+                <strong>{c.supportEmail}</strong>
+              ) : (
+                <>our support team via the Contact page</>
+              )}{' '}
+              with your phone number and transaction reference.
             </p>
           </section>
           <section className="space-y-1.5">

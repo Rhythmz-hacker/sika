@@ -21,10 +21,13 @@ test.describe('Paystack Activation Legal Pages', () => {
       for (const p of pages) {
         await page.goto(p.route);
         await expect(page.getByRole('heading', { name: p.heading })).toBeVisible();
-        const bodyText = (await page.locator('body').innerText()).toLowerCase();
+        const rawText = await page.locator('body').innerText();
+        expect(rawText).not.toMatch(/\[[A-Z][A-Z0-9_]*\]/);
+        const bodyText = rawText.toLowerCase();
         expect(bodyText).not.toContain('draft');
         expect(bodyText).not.toContain('requires legal review');
         expect(bodyText).not.toContain('needs legal review');
+        expect(bodyText).not.toContain('legal review');
         const footer = page.locator('footer');
         await expect(footer.getByRole('link', { name: 'Privacy' })).toBeVisible();
         await expect(footer.getByRole('link', { name: 'Terms' })).toBeVisible();

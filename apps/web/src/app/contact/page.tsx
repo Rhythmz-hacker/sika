@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { KenteStripe, SikaButton, SikaCard } from '@sika/ui';
+import { SIKA_COMPANY } from '@/config/company';
 import { SikaFooter } from '@/components/sika-footer';
 
 export default function ContactPage() {
@@ -42,12 +43,25 @@ export default function ContactPage() {
           ← Back to Sika
         </Link>
         <h1 className="text-3xl font-bold">Contact Sika</h1>
-        <SikaCard className="text-sm space-y-1.5">
-          <p><strong>Business address:</strong> [BUSINESS_ADDRESS]</p>
-          <p><strong>Support email:</strong> [SUPPORT_EMAIL]</p>
-          <p><strong>Phone:</strong> [SUPPORT_PHONE]</p>
-          <p><strong>Hours:</strong> [SUPPORT_HOURS]</p>
-        </SikaCard>
+        {(SIKA_COMPANY.address ||
+          SIKA_COMPANY.supportEmail ||
+          SIKA_COMPANY.supportPhone ||
+          SIKA_COMPANY.supportHours) && (
+          <SikaCard className="text-sm space-y-1.5">
+            {SIKA_COMPANY.address && (
+              <p><strong>Business address:</strong> {SIKA_COMPANY.address}</p>
+            )}
+            {SIKA_COMPANY.supportEmail && (
+              <p><strong>Support email:</strong> {SIKA_COMPANY.supportEmail}</p>
+            )}
+            {SIKA_COMPANY.supportPhone && (
+              <p><strong>Phone:</strong> {SIKA_COMPANY.supportPhone}</p>
+            )}
+            {SIKA_COMPANY.supportHours && (
+              <p><strong>Hours:</strong> {SIKA_COMPANY.supportHours}</p>
+            )}
+          </SikaCard>
+        )}
         <SikaCard>
           <form onSubmit={handleSubmit} className="space-y-4">
             {/* Honeypot field hidden from humans */}

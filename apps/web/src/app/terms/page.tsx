@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { CURRENT_LEGAL_VERSIONS } from '@sika/shared/legal';
 import { KenteStripe, SikaCard } from '@sika/ui';
+import { SIKA_COMPANY } from '@/config/company';
 import { SikaFooter } from '@/components/sika-footer';
 
 export const metadata: Metadata = {
@@ -11,6 +12,7 @@ export const metadata: Metadata = {
 };
 
 export default function TermsPage() {
+  const c = SIKA_COMPANY;
   return (
     <div className="min-h-[100dvh] flex flex-col" style={{ backgroundColor: '#F3EBDD', color: '#14201B' }}>
       <KenteStripe />
@@ -29,7 +31,18 @@ export default function TermsPage() {
           <section className="space-y-1.5">
             <h2 className="text-lg font-bold">1. Definitions</h2>
             <p>
-              &ldquo;Sika&rdquo; means <strong>[COMPANY_LEGAL_NAME]</strong> (Registration No. <strong>[COMPANY_REG_NUMBER]</strong>), located at <strong>[BUSINESS_ADDRESS]</strong>. &ldquo;Merchant&rdquo; means a business using Sika to accept payments. &ldquo;Developer&rdquo; means a technical user integrating Sika&rsquo;s APIs. Payments are processed by licensed payment service providers.
+              &ldquo;Sika&rdquo; means <strong>{c.legalName || 'Sika Payment'}</strong>
+              {c.regNumber ? (
+                <>
+                  {' '}(Registration No. <strong>{c.regNumber}</strong>)
+                </>
+              ) : null}
+              {c.address ? (
+                <>
+                  , located at <strong>{c.address}</strong>
+                </>
+              ) : null}
+              . &ldquo;Merchant&rdquo; means a business using Sika to accept payments. &ldquo;Developer&rdquo; means a technical user integrating Sika&rsquo;s APIs. Payments are processed by licensed payment service providers.
             </p>
           </section>
 
@@ -101,7 +114,15 @@ export default function TermsPage() {
           <section className="space-y-1.5">
             <h2 className="text-lg font-bold">11. Security Responsibilities</h2>
             <p>
-              You are responsible for safeguarding your login credentials, devices, OTPs, and API keys, and must notify Sika immediately at <strong>[SUPPORT_EMAIL]</strong> of any suspected compromise.
+              You are responsible for safeguarding your login credentials, devices, OTPs, and API keys, and must notify Sika immediately
+              {c.supportEmail ? (
+                <>
+                  {' '}at <strong>{c.supportEmail}</strong>
+                </>
+              ) : (
+                <> via our Contact page</>
+              )}{' '}
+              of any suspected compromise.
             </p>
           </section>
 
@@ -137,7 +158,17 @@ export default function TermsPage() {
           <section className="space-y-1.5">
             <h2 className="text-lg font-bold">16. Governing Law, Disputes &amp; Contact</h2>
             <p>
-              These Terms are governed by the laws of the <strong>Republic of Ghana</strong>. Disputes will first be addressed through good-faith negotiation and, if unresolved, submitted to the courts of Ghana. Legal notices: <strong>[LEGAL_EMAIL]</strong> · Support: <strong>[SUPPORT_EMAIL]</strong>.
+              These Terms are governed by the laws of the <strong>Republic of Ghana</strong>. Disputes will first be addressed through good-faith negotiation and, if unresolved, submitted to the courts of Ghana.
+              {c.legalEmail ? (
+                <>
+                  {' '}Legal notices: <strong>{c.legalEmail}</strong>.
+                </>
+              ) : null}
+              {c.supportEmail ? (
+                <>
+                  {' '}Support: <strong>{c.supportEmail}</strong>.
+                </>
+              ) : null}
             </p>
           </section>
         </SikaCard>

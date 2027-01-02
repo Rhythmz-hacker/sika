@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { CURRENT_LEGAL_VERSIONS } from '@sika/shared/legal';
 import { KenteStripe, SikaCard } from '@sika/ui';
+import { SIKA_COMPANY } from '@/config/company';
 import { SikaFooter } from '@/components/sika-footer';
 
 export const metadata: Metadata = {
@@ -13,6 +14,7 @@ export const metadata: Metadata = {
 const RETENTION_YEARS = process.env.FINANCIAL_RECORD_RETENTION_YEARS ?? '7';
 
 export default function PrivacyPage() {
+  const c = SIKA_COMPANY;
   return (
     <div className="min-h-[100dvh] flex flex-col" style={{ backgroundColor: '#F3EBDD', color: '#14201B' }}>
       <KenteStripe />
@@ -31,15 +33,39 @@ export default function PrivacyPage() {
           <section className="space-y-2">
             <h2 className="text-lg font-bold">1. Who We Are</h2>
             <p>
-              This Privacy Policy explains how <strong>Sika Payment</strong> (&ldquo;Sika&rdquo;, &ldquo;we&rdquo;, &ldquo;us&rdquo;), operated by{' '}
-              <strong>[COMPANY_LEGAL_NAME]</strong> (Company Registration No. <strong>[COMPANY_REG_NUMBER]</strong>), with registered office at{' '}
-              <strong>[BUSINESS_ADDRESS]</strong>, collects, uses, stores, and protects personal data.
+              This Privacy Policy explains how <strong>Sika Payment</strong> (&ldquo;Sika&rdquo;, &ldquo;we&rdquo;, &ldquo;us&rdquo;)
+              {c.legalName ? (
+                <>
+                  , operated by <strong>{c.legalName}</strong>
+                </>
+              ) : null}
+              {c.regNumber ? (
+                <>
+                  {' '}(Company Registration No. <strong>{c.regNumber}</strong>)
+                </>
+              ) : null}
+              {c.address ? (
+                <>
+                  , with registered office at <strong>{c.address}</strong>
+                </>
+              ) : null}
+              , collects, uses, stores, and protects personal data.
             </p>
-            <p>
-              Data Protection Commission (Ghana) Registration No.: <strong>[DPC_REG_NUMBER]</strong>.
-              For privacy questions or requests, contact our Data Protection Officer at{' '}
-              <strong>[PRIVACY_EMAIL]</strong>.
-            </p>
+            {(c.dpcRegNumber || c.privacyEmail) && (
+              <p>
+                {c.dpcRegNumber ? (
+                  <>
+                    Data Protection Commission (Ghana) Registration No.: <strong>{c.dpcRegNumber}</strong>.{' '}
+                  </>
+                ) : null}
+                {c.privacyEmail ? (
+                  <>
+                    For privacy questions or requests, contact our Data Protection Officer at{' '}
+                    <strong>{c.privacyEmail}</strong>.
+                  </>
+                ) : null}
+              </p>
+            )}
           </section>
 
           <section className="space-y-2">
@@ -99,7 +125,12 @@ export default function PrivacyPage() {
           <section className="space-y-2">
             <h2 className="text-lg font-bold">6. Storage Location &amp; Cross-Border Transfers</h2>
             <p>
-              Primary servers and backups are hosted in <strong>[SERVER_LOCATION]</strong>. Where data is processed outside Ghana by a payment processor or infrastructure provider, we require contractual data-protection safeguards consistent with Act 843.
+              {c.serverLocation ? (
+                <>
+                  Primary servers and backups are hosted in <strong>{c.serverLocation}</strong>.{' '}
+                </>
+              ) : null}
+              Where data is processed outside Ghana by a payment processor or infrastructure provider, we require contractual data-protection safeguards consistent with Act 843.
             </p>
           </section>
 
@@ -113,7 +144,14 @@ export default function PrivacyPage() {
           <section className="space-y-2">
             <h2 className="text-lg font-bold">8. Your Rights</h2>
             <p>
-              Under Act 843, you have the right to request access to your personal data, correction of inaccurate data, deletion where legally permitted (subject to mandatory financial record retention), objection to certain processing, withdrawal of consent, and to lodge a complaint with the Data Protection Commission of Ghana. Send requests to <strong>[PRIVACY_EMAIL]</strong>; we respond within 30 days.
+              Under Act 843, you have the right to request access to your personal data, correction of inaccurate data, deletion where legally permitted (subject to mandatory financial record retention), objection to certain processing, withdrawal of consent, and to lodge a complaint with the Data Protection Commission of Ghana.
+              {c.privacyEmail ? (
+                <>
+                  {' '}Send requests to <strong>{c.privacyEmail}</strong>; we respond within 30 days.
+                </>
+              ) : (
+                <> You can submit requests through our Contact page; we respond within 30 days.</>
+              )}
             </p>
           </section>
 
