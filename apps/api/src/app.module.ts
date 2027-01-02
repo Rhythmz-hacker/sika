@@ -12,6 +12,7 @@ import { OpsModule } from './ops/ops.module.js';
 import { OrganizationsModule } from './organizations/organizations.module.js';
 import { PaymentsModule } from './payments/payments.module.js';
 import { RedisModule } from './redis/redis.module.js';
+import { StatusModule } from './status/status.module.js';
 import { StorageModule } from './storage/storage.module.js';
 import { WalletModule } from './wallet/wallet.module.js';
 
@@ -22,6 +23,7 @@ import { WalletModule } from './wallet/wallet.module.js';
     LedgerModule,
     NotificationsModule,
     StorageModule,
+    StatusModule,
     AuthModule,
     ConsoleModule,
     ControlModule,

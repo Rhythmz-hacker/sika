@@ -24,6 +24,10 @@ import {
   ControlStep9Panel,
   ControlWalletsSusuPanel,
 } from '@/components/control-steps-6-9';
+import {
+  ControlCustomer360Panel,
+  ControlRegulatoryStatusHealthPanel,
+} from '@/components/control-step11';
 import { canAccessControlTab } from '@/lib/control-permissions';
 import { bffFetch } from '@/lib/browser-api';
 
@@ -128,7 +132,10 @@ export default function SikaControlPage() {
     | 'wallets'
     | 'providers'
     | 'step9'
+    | 'customer360'
+    | 'step11'
   >('home');
+  const [customer360Phone, setCustomer360Phone] = useState('');
   const [days, setDays] = useState<7 | 30 | 90>(30);
   const [home, setHome] = useState<ControlHome | null>(null);
   const [merchants, setMerchants] = useState<MerchantRow[]>([]);
@@ -140,6 +147,7 @@ export default function SikaControlPage() {
     payments: Array<{ reference: string; amount_minor: string; status: string; merchant_name: string }>;
     organizations: Array<{ id: string; public_id: string; display_name: string; status: string }>;
     users: Array<{ id: string; full_name: string; email: string | null; phone_e164: string | null }>;
+    customers?: Array<{ phone_e164: string; masked_phone: string; payment_count: number }>;
   } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -309,6 +317,8 @@ export default function SikaControlPage() {
               ['wallets', 'Wallets & Susu', null],
               ['providers', 'Providers & System', null],
               ['step9', 'Comms, Pricing & Settings', null],
+              ['customer360', 'Customer 360', null],
+              ['step11', 'Regulatory & Health', null],
             ] as const
           )
             .filter(([id]) => roles.length === 0 || canAccessControlTab(roles, id))
@@ -381,7 +391,21 @@ export default function SikaControlPage() {
                   ))}
                 </div>
                 <div>
-                  <p className="font-bold mb-1">Users ({searchRes.users.length})</p>
+                  <p className="font-bold mb-1">Users &amp; Customers ({searchRes.users.length + (searchRes.customers?.length ?? 0)})</p>
+                  {(searchRes.customers ?? []).map((c) => (
+                    <button
+                      key={c.phone_e164}
+                      type="button"
+                      onClick={() => {
+                        setCustomer360Phone(c.phone_e164);
+                        setTab('customer360');
+                        setSearchRes(null);
+                      }}
+                      className="block text-left py-1 underline font-semibold text-[#0F3D2E]"
+                    >
+                      Customer {c.masked_phone} ({c.payment_count} payments)
+                    </button>
+                  ))}
                   {searchRes.users.map((u) => (
                     <p key={u.id} className="py-1 border-b" style={{ borderColor: '#F0E7D8' }}>
                       {u.full_name} · {u.phone_e164 ?? u.email}
@@ -748,6 +772,8 @@ export default function SikaControlPage() {
           {tab === 'wallets' && <ControlWalletsSusuPanel platformRole={role} />}
           {tab === 'providers' && <ControlProvidersSystemPanel />}
           {tab === 'step9' && <ControlStep9Panel platformRole={role} />}
+          {tab === 'customer360' && <ControlCustomer360Panel initialPhone={customer360Phone} />}
+          {tab === 'step11' && <ControlRegulatoryStatusHealthPanel />}
         </main>
       </div>
     </div>

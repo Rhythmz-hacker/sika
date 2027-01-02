@@ -1209,4 +1209,125 @@ export class WorkerService {
 
     return { sent, mailboxOnly, bounced, retried, failed };
   }
+
+  /**
+   * Step 11C: Daily check for upcoming BoG / FIC regulatory reporting deadlines.
+   */
+  async checkRegulatoryDeadlines(): Promise<{ reminders: number }> {
+    const tpls = await this.appPool.query<{
+      id: string;
+      code: string;
+      name: string;
+      due_day_of_month: number;
+    }>(`SELECT id, code, name, due_day_of_month FROM sika.regulatory_report_templates WHERE active = true`);
+
+    const now = new Date();
+    const dayOfMonth = now.getUTCDate();
+    const periodMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+    let reminders = 0;
+
+    for (const tpl of tpls.rows) {
+      const daysLeft = tpl.due_day_of_month - dayOfMonth;
+      if (daysLeft >= 0 && daysLeft <= 3) {
+        const sub = await this.appPool.query(
+          `SELECT id FROM sika.regulatory_reports
+           WHERE template_id = $1 AND period_month = $2 AND status = 'submitted'
+           LIMIT 1`,
+          [tpl.id, periodMonth],
+        );
+        if (sub.rowCount === 0) {
+          await this.appPool.query(
+            `INSERT INTO sika.audit_logs (actor_type, action, entity_type, entity_id, after)
+             VALUES ('system', 'worker.regulatory_deadline_reminder', 'regulatory_template', $1, $2::jsonb)`,
+            [tpl.id, JSON.stringify({ code: tpl.code, name: tpl.name, periodMonth, daysLeft })],
+          );
+          reminders += 1;
+        }
+      }
+    }
+    return { reminders };
+  }
+
+  /**
+   * Step 11D: Record daily status snapshot per component for 90-day history.
+   */
+  async recordDailyStatusSnapshots(): Promise<{ recorded: number }> {
+    const threshRes = await this.appPool.query<{
+      component_code: string;
+      degraded_success_pct: string;
+      down_success_pct: string;
+    }>(`SELECT component_code, degraded_success_pct, down_success_pct FROM sika.status_thresholds`);
+
+    let recorded = 0;
+    for (const t of threshRes.rows) {
+      const mRes = await this.appPool.query<{ total: number; ok: number }>(
+        t.component_code === 'payouts'
+          ? `SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status != 'failed')::int AS ok
+             FROM sika.payouts WHERE created_at >= CURRENT_DATE`
+          : `SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status = 'succeeded')::int AS ok
+             FROM sika.payments
+             WHERE created_at >= CURRENT_DATE
+               AND (CASE WHEN rail IN ('card_visa', 'card_mastercard') THEN 'cards' ELSE rail::text END) = $1`,
+        t.component_code === 'payouts' ? [] : [t.component_code],
+      );
+      const total = mRes.rows[0]?.total ?? 0;
+      const ok = mRes.rows[0]?.ok ?? 0;
+      const pct = total === 0 ? 100 : Math.round((ok / total) * 10000) / 100;
+      const status =
+        total === 0
+          ? 'operational'
+          : pct < Number(t.down_success_pct)
+            ? 'down'
+            : pct < Number(t.degraded_success_pct)
+              ? 'degraded'
+              : 'operational';
+
+      await this.appPool.query(
+        `INSERT INTO sika.status_snapshots (component_code, day, status, success_rate_pct, avg_latency_ms)
+         VALUES ($1, CURRENT_DATE, $2, $3, 0)
+         ON CONFLICT (component_code, day) DO UPDATE
+           SET status = EXCLUDED.status, success_rate_pct = EXCLUDED.success_rate_pct`,
+        [t.component_code, status, pct],
+      );
+      recorded += 1;
+    }
+    return { recorded };
+  }
+
+  /**
+   * Step 11E: Hourly merchant health score recalculation (never auto-suspends or auto-holds).
+   */
+  async recalculateMerchantHealthScores(): Promise<{ updated: number }> {
+    const cfgRes = await this.appPool.query<{ amber_threshold: number; red_threshold: number }>(
+      `SELECT amber_threshold, red_threshold FROM sika.merchant_health_config WHERE id = 1`,
+    );
+    const cfg = cfgRes.rows[0] ?? { amber_threshold: 70, red_threshold: 45 };
+    const orgs = await this.appPool.query<{ id: string }>(
+      `SELECT id FROM sika.organizations WHERE type = 'merchant' AND status IN ('live', 'test', 'pending_review')`,
+    );
+
+    let updated = 0;
+    for (const org of orgs.rows) {
+      const pRes = await this.appPool.query<{ total: number; failed: number }>(
+        `SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status = 'failed')::int AS failed
+         FROM sika.payments WHERE organization_id = $1 AND created_at >= now() - interval '7 days'`,
+        [org.id],
+      );
+      const total = Math.max(1, pRes.rows[0]?.total ?? 0);
+      const failed = pRes.rows[0]?.failed ?? 0;
+      const declineRate = (pRes.rows[0]?.total ?? 0) > 0 ? failed / total : 0;
+      const penalty = declineRate > 0.25 ? Math.min(40, Math.round(declineRate * 60)) : 0;
+      const score = Math.max(0, 100 - penalty);
+      const band = score < cfg.red_threshold ? 'red' : score < cfg.amber_threshold ? 'amber' : 'healthy';
+      const reasons = penalty > 0 ? [`High payment decline rate (${Math.round(declineRate * 100)}%)`] : [];
+
+      await this.appPool.query(
+        `INSERT INTO sika.merchant_health_scores (organization_id, score, band, top_reasons, metrics, suggested_actions)
+         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, '[]'::jsonb)`,
+        [org.id, score, band, JSON.stringify(reasons), JSON.stringify({ declineRate })],
+      );
+      updated += 1;
+    }
+    return { updated };
+  }
 }

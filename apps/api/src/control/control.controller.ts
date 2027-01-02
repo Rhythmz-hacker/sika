@@ -23,6 +23,7 @@ import { ControlOpsSysService } from './control-ops-sys.service.js';
 import { ControlRiskService } from './control-risk.service.js';
 import { ControlService } from './control.service.js';
 import { ControlStaffService } from './control-staff.service.js';
+import { ControlStep11Service } from './control-step11.service.js';
 import { ControlTransactionsService } from './control-transactions.service.js';
 import { ControlWalletsSusuService } from './control-wallets-susu.service.js';
 
@@ -37,6 +38,7 @@ export class ControlController {
     @Inject(ControlWalletsSusuService) private readonly walletsSusu: ControlWalletsSusuService,
     @Inject(ControlOpsSysService) private readonly opsSys: ControlOpsSysService,
     @Inject(ControlStaffService) private readonly staff: ControlStaffService,
+    @Inject(ControlStep11Service) private readonly step11: ControlStep11Service,
     @Inject(OpsService) private readonly ops: OpsService,
   ) {}
 
@@ -866,5 +868,191 @@ export class ControlController {
     @Req() req: Request,
   ) {
     return this.ops.getStagingOtpCode(actor.userId, destination, req.ip, req.headers['user-agent']);
+  }
+
+  // ---- Step 11A: Customer 360 (Phone-First) ----
+  @Get('customers/360')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  customer360(@Query('phone') phone: string, @CurrentUser() user: AuthenticatedUser) {
+    return this.step11.getCustomer360(
+      phone ?? '',
+      user.platformRole,
+      user.platformRoles ?? [user.platformRole],
+    );
+  }
+
+  @Post('customers/360/call-log')
+  @HttpCode(201)
+  @RequirePlatformRoles('support', 'ops_admin', 'super_admin')
+  logCustomerCall(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { phone: string; outcome: string; summary: string; paymentId?: string },
+  ) {
+    return this.step11.logCustomerCall(actor.userId, body);
+  }
+
+  @Post('customers/360/risk-note')
+  @HttpCode(201)
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  addCustomerRiskNote(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { phone: string; note: string },
+  ) {
+    return this.step11.addCustomerRiskNote(actor.userId, body);
+  }
+
+  @Post('customers/360/watchlist')
+  @HttpCode(201)
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  addCustomerToWatchlist(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { phone: string; reason: string },
+  ) {
+    return this.step11.addCustomerToWatchlist(actor.userId, body);
+  }
+
+  @Post('customers/360/tickets')
+  @HttpCode(201)
+  @RequirePlatformRoles('support', 'ops_admin', 'super_admin')
+  openCustomerTicket(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { phone: string; subject: string; description: string; category?: string; paymentId?: string },
+  ) {
+    return this.step11.openCustomerTicket(actor.userId, body);
+  }
+
+  @Post('customers/360/resend-receipt')
+  @HttpCode(200)
+  @RequirePlatformRoles('support', 'ops_admin', 'super_admin')
+  resendCustomerReceipt(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { paymentId: string; email?: string },
+  ) {
+    return this.step11.resendCustomerReceipt(actor.userId, body);
+  }
+
+  // ---- Step 11C: Regulatory Reporting Pack (BoG / FIC) ----
+  @Get('regulatory/templates')
+  @RequirePlatformRoles('risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  listRegulatoryTemplates() {
+    return this.step11.listRegulatoryTemplates();
+  }
+
+  @Patch('regulatory/templates/:id')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  updateRegulatoryTemplate(
+    @Param('id') id: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { fieldsConfig?: unknown[]; layoutConfig?: Record<string, unknown>; dueDayOfMonth?: number; active?: boolean },
+  ) {
+    return this.step11.updateRegulatoryTemplate(id, actor.userId, body);
+  }
+
+  @Get('regulatory/reports')
+  @RequirePlatformRoles('risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  listRegulatoryReports(@CurrentUser() actor: AuthenticatedUser) {
+    return this.step11.listRegulatoryReports(actor.platformRoles ?? [actor.platformRole]);
+  }
+
+  @Post('regulatory/reports/generate')
+  @HttpCode(201)
+  @RequirePlatformRoles('risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  generateRegulatoryReport(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { templateId: string; periodMonth: string },
+  ) {
+    return this.step11.generateRegulatoryReport(
+      actor.userId,
+      actor.platformRoles ?? [actor.platformRole],
+      body,
+    );
+  }
+
+  @Post('regulatory/reports/:id/transition')
+  @HttpCode(200)
+  @RequirePlatformRoles('risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  transitionRegulatoryReport(
+    @Param('id') id: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { action: 'review' | 'approve' | 'submit'; submissionReference?: string; notes?: string },
+  ) {
+    return this.step11.transitionRegulatoryReport(
+      id,
+      actor.userId,
+      actor.platformRoles ?? [actor.platformRole],
+      body,
+    );
+  }
+
+  // ---- Step 11D: Status Page Config & Incidents ----
+  @Get('status/config')
+  @RequirePlatformRoles('support', 'ops_admin', 'super_admin')
+  getStatusConfig() {
+    return this.step11.getStatusConfig();
+  }
+
+  @Patch('status/thresholds/:componentCode')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  updateStatusThreshold(
+    @Param('componentCode') componentCode: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { degradedSuccessPct?: number; downSuccessPct?: number; degradedLatencyMs?: number; downLatencyMs?: number },
+  ) {
+    return this.step11.updateStatusThreshold(componentCode, actor.userId, body);
+  }
+
+  @Post('status/incidents')
+  @HttpCode(201)
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  createStatusIncident(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { title: string; componentCode: string; kind?: 'incident' | 'maintenance'; severity?: 'minor' | 'major' | 'critical'; status?: string; message: string; scheduledFor?: string },
+  ) {
+    return this.step11.createStatusIncident(actor.userId, body);
+  }
+
+  @Patch('status/incidents/:id')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  updateStatusIncident(
+    @Param('id') id: string,
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { status: string; message?: string },
+  ) {
+    return this.step11.updateStatusIncident(id, actor.userId, body);
+  }
+
+  // ---- Step 11E: Merchant Health Score ----
+  @Get('health-scores/config')
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  getHealthConfig() {
+    return this.step11.getHealthConfig();
+  }
+
+  @Patch('health-scores/config')
+  @RequirePlatformRoles('ops_admin', 'super_admin')
+  updateHealthConfig(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Body() body: { amberThreshold: number; redThreshold: number },
+  ) {
+    return this.step11.updateHealthConfig(actor.userId, body);
+  }
+
+  @Get('health-scores/at-risk')
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  getAtRiskMerchants() {
+    return this.step11.getAtRiskMerchants();
+  }
+
+  @Get('merchants/:orgId/health')
+  @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
+  getMerchantHealth(@Param('orgId') orgId: string) {
+    return this.step11.getMerchantHealth(orgId);
+  }
+
+  @Post('health-scores/recalculate')
+  @HttpCode(200)
+  @RequirePlatformRoles('risk_analyst', 'ops_admin', 'super_admin')
+  recalculateHealth(@Body() body: { organizationId?: string }) {
+    return this.step11.recalculateMerchantHealthScores(body?.organizationId);
   }
 }

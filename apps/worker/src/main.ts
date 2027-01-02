@@ -78,6 +78,21 @@ async function bootstrap() {
     DAILY_KYC_EXPIRY_SCHEDULE,
     { name: 'kyc-expiry-reminders' },
   );
+  await queue.upsertJobScheduler(
+    'merchant-health-hourly',
+    { every: 3_600_000 },
+    { name: 'merchant-health-hourly' },
+  );
+  await queue.upsertJobScheduler(
+    'regulatory-deadlines-daily',
+    { pattern: '0 8 * * *', tz: 'Africa/Accra' },
+    { name: 'regulatory-deadlines-daily' },
+  );
+  await queue.upsertJobScheduler(
+    'status-snapshots-hourly',
+    { every: 3_600_000 },
+    { name: 'status-snapshots-hourly' },
+  );
   if (migrationPool) {
     await queue.upsertJobScheduler(
       'monthly-partitions',
@@ -108,6 +123,12 @@ async function bootstrap() {
           return service.processSusuDueCycles();
         case 'kyc-expiry-reminders':
           return service.checkExpiringKycDocuments();
+        case 'merchant-health-hourly':
+          return service.recalculateMerchantHealthScores();
+        case 'regulatory-deadlines-daily':
+          return service.checkRegulatoryDeadlines();
+        case 'status-snapshots-hourly':
+          return service.recordDailyStatusSnapshots();
         case 'monthly-partitions':
           return service.ensureMonthlyPartitions();
         default:

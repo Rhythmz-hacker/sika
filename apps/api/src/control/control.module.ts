@@ -10,6 +10,7 @@ import { ControlOpsSysService } from './control-ops-sys.service.js';
 import { ControlRiskService } from './control-risk.service.js';
 import { ControlService } from './control.service.js';
 import { ControlStaffService } from './control-staff.service.js';
+import { ControlStep11Service } from './control-step11.service.js';
 import { ControlTransactionsService } from './control-transactions.service.js';
 import { ControlWalletsSusuService } from './control-wallets-susu.service.js';
 import { StaffInviteController } from './staff-invite.controller.js';
@@ -25,6 +26,7 @@ import { StaffInviteController } from './staff-invite.controller.js';
     ControlWalletsSusuService,
     ControlOpsSysService,
     ControlStaffService,
+    ControlStep11Service,
   ],
   exports: [
     ControlService,
@@ -34,6 +36,7 @@ import { StaffInviteController } from './staff-invite.controller.js';
     ControlWalletsSusuService,
     ControlOpsSysService,
     ControlStaffService,
+    ControlStep11Service,
   ],
 })
 export class ControlModule {}

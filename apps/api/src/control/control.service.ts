@@ -35,12 +35,19 @@ export class ControlService {
   async globalSearch(query: string, platformRole: string) {
     const q = query.trim();
     if (!q) {
-      return { payments: [], organizations: [], users: [] };
+      return { payments: [], organizations: [], users: [], customers: [] };
     }
     const like = `%${q}%`;
     const maskPii = platformRole === 'support';
+    let normalizedPhone: string | null = null;
+    try {
+      normalizedPhone = normalizeGhanaPhone(q);
+    } catch {
+      normalizedPhone = null;
+    }
+    const phonePattern = normalizedPhone ? `%${normalizedPhone}%` : like;
 
-    const [payRes, orgRes, userRes] = await Promise.all([
+    const [payRes, orgRes, userRes, custRes] = await Promise.all([
       this.pool.query(
         `SELECT p.id, p.reference, p.amount_minor, p.currency, p.rail, p.status, p.livemode,
                 p.merchant_reference, p.created_at, o.display_name AS merchant_name
@@ -62,10 +69,22 @@ export class ControlService {
       this.pool.query(
         `SELECT id, full_name, email, phone_e164, platform_role, status, created_at
          FROM sika.users
-         WHERE full_name ILIKE $1 OR email::text ILIKE $1 OR phone_e164 ILIKE $1
+         WHERE full_name ILIKE $1 OR email::text ILIKE $1 OR phone_e164 ILIKE $2
          ORDER BY created_at DESC
          LIMIT 10`,
-        [like],
+        [like, phonePattern],
+      ),
+      this.pool.query(
+        `SELECT p.payer_phone_e164 AS phone_e164,
+                COUNT(*)::int AS payment_count,
+                MAX(p.created_at) AS last_seen_at,
+                (SELECT w.id FROM sika.wallets w JOIN sika.users u ON u.id = w.user_id WHERE u.phone_e164 = p.payer_phone_e164 LIMIT 1) AS wallet_id
+         FROM sika.payments p
+         WHERE p.payer_phone_e164 IS NOT NULL AND p.payer_phone_e164 ILIKE $1
+         GROUP BY p.payer_phone_e164
+         ORDER BY MAX(p.created_at) DESC
+         LIMIT 10`,
+        [phonePattern],
       ),
     ]);
 
@@ -80,6 +99,13 @@ export class ControlService {
         platform_role: u.platform_role,
         status: u.status,
         created_at: u.created_at,
+      })),
+      customers: custRes.rows.map((c) => ({
+        phone_e164: c.phone_e164,
+        masked_phone: maskPhone(c.phone_e164 as string),
+        payment_count: c.payment_count,
+        wallet_id: c.wallet_id ?? null,
+        last_seen_at: c.last_seen_at,
       })),
     };
   }

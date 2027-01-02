@@ -38,6 +38,13 @@ interface SummaryResponse {
 export default function DashboardOverviewPage() {
   const { org, livemode } = useDashboard();
   const [data, setData] = useState<SummaryResponse | null>(null);
+  const [health, setHealth] = useState<{
+    healthy: boolean;
+    webhookFailures24h: number;
+    apiErrors24h: number;
+    expiringDocsCount: number;
+    issues: Array<{ code: string; severity: string; title: string; fixHref: string }>;
+  } | null>(null);
   const [days, setDays] = useState<7 | 30 | 90>(30);
 
   useEffect(() => {
@@ -46,6 +53,11 @@ export default function DashboardOverviewPage() {
       `/api/proxy/organizations/${org.id}/dashboard?livemode=${livemode}&days=${days}`,
     ).then((res) => {
       if (res.ok) setData(res.data);
+    });
+    bffFetch<NonNullable<typeof health>>(
+      `/api/proxy/organizations/${org.id}/integration-health?livemode=${livemode}`,
+    ).then((res) => {
+      if (res.ok) setHealth(res.data);
     });
   }, [org, livemode, days]);
 
@@ -86,6 +98,41 @@ export default function DashboardOverviewPage() {
           </p>
         </SikaCard>
       </div>
+
+      {/* Integration Health (Step 11E) */}
+      {health && (
+        <SikaCard>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold">Integration Health</h2>
+              <p className="text-xs opacity-75">
+                Webhooks (24h failed: {health.webhookFailures24h}) · API errors (24h: {health.apiErrors24h}) · Expiring KYC docs: {health.expiringDocsCount}
+              </p>
+            </div>
+            <span
+              className="px-2.5 py-1 rounded-full text-xs font-bold uppercase"
+              style={{
+                backgroundColor: health.healthy ? 'rgba(15,61,46,0.12)' : 'rgba(226,167,46,0.22)',
+                color: health.healthy ? '#0F3D2E' : '#7A5400',
+              }}
+            >
+              {health.healthy ? 'Healthy' : 'Needs Attention'}
+            </span>
+          </div>
+          {health.issues.length > 0 && (
+            <div className="mt-3 space-y-2">
+              {health.issues.map((iss) => (
+                <div key={iss.code} className="p-2.5 rounded-xl border bg-white/75 flex flex-wrap items-center justify-between gap-2 text-xs" style={{ borderColor: '#E5DAC6' }}>
+                  <span>{iss.title}</span>
+                  <Link href={iss.fixHref} className="font-semibold underline text-[#0F3D2E]">
+                    Fix this →
+                  </Link>
+                </div>
+              ))}
+            </div>
+          )}
+        </SikaCard>
+      )}
 
       {/* Merchant Analytics Charts */}
       {data.charts && (

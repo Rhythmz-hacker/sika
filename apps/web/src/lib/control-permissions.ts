@@ -110,7 +110,10 @@ export function canAccessControlTab(roles: string[], tabId: string): boolean {
     case 'transactions':
     case 'wallets':
     case 'step9':
+    case 'customer360':
       return has('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin');
+    case 'step11':
+      return has('risk_analyst', 'finance', 'ops_admin', 'super_admin');
     case 'finance':
       return has('finance', 'ops_admin', 'super_admin');
     case 'risk':

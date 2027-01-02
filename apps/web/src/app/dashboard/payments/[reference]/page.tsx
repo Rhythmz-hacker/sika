@@ -44,13 +44,26 @@ export default function PaymentDetailPage() {
   const [refundAmountGhs, setRefundAmountGhs] = useState('');
   const [refundMsg, setRefundMsg] = useState('');
   const [refundErr, setRefundErr] = useState('');
+  const [failureInfo, setFailureInfo] = useState<{ title: string; explanation: string; customerAction: string } | null>(null);
+  const [disputeReason, setDisputeReason] = useState('');
+  const [disputeFile, setDisputeFile] = useState<File | null>(null);
+  const [disputeMsg, setDisputeMsg] = useState<string | null>(null);
 
   async function loadDetail() {
     if (!org || !reference) return;
     const res = await bffFetch<PaymentDetail>(
       `/api/proxy/organizations/${org.id}/payments/${reference}?livemode=${livemode}`,
     );
-    if (res.ok) setDetail(res.data);
+    if (res.ok) {
+      setDetail(res.data);
+      const st = res.data.payment.status;
+      if (st === 'failed' || st === 'expired') {
+        const exp = await bffFetch<{ title: string; explanation: string; customerAction: string }>(
+          `/api/proxy/organizations/${org.id}/payments/${reference}/explain-failure`,
+        );
+        if (exp.ok) setFailureInfo(exp.data);
+      }
+    }
   }
 
   useEffect(() => {
@@ -174,6 +187,62 @@ export default function PaymentDetailPage() {
           </ul>
         </SikaCard>
       )}
+
+      {failureInfo && (
+        <SikaCard>
+          <h2 className="text-base font-bold text-[#B4442B]">Why did this payment fail?</h2>
+          <p className="text-sm font-semibold mt-1">{failureInfo.title}</p>
+          <p className="text-sm opacity-80 mt-1">{failureInfo.explanation}</p>
+          <p className="text-xs font-semibold mt-2 text-[#0F3D2E]">
+            What the customer should do: {failureInfo.customerAction}
+          </p>
+        </SikaCard>
+      )}
+
+      <SikaCard>
+        <h2 className="text-base font-bold mb-2">Raise Dispute / Upload Evidence</h2>
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!org) return;
+            const fd = new FormData();
+            fd.append('reason', disputeReason);
+            if (disputeFile) fd.append('file', disputeFile);
+            const r = await fetch(`/api/proxy/organizations/${org.id}/payments/${reference}/dispute`, {
+              method: 'POST',
+              body: fd,
+            });
+            if (r.ok) {
+              setDisputeReason('');
+              setDisputeFile(null);
+              setDisputeMsg('Dispute & evidence submitted to Sika Support.');
+            }
+          }}
+          className="space-y-3"
+        >
+          <input
+            required
+            placeholder="Reason or note (e.g. Delivery receipt attached)"
+            value={disputeReason}
+            onChange={(e) => setDisputeReason(e.target.value)}
+            className="w-full min-h-[44px] px-3 rounded-xl border bg-white text-sm"
+            style={{ borderColor: '#DDD2BE' }}
+          />
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="min-h-[44px] px-3 rounded-xl border flex items-center text-xs font-semibold cursor-pointer bg-white" style={{ borderColor: '#DDD2BE' }}>
+              <span>{disputeFile ? disputeFile.name : 'Attach evidence (JPG/PNG/PDF)'}</span>
+              <input
+                type="file"
+                accept=".jpg,.jpeg,.png,.pdf"
+                className="sr-only"
+                onChange={(e) => setDisputeFile(e.target.files?.[0] ?? null)}
+              />
+            </label>
+            <SikaButton type="submit" variant="secondary">Submit Dispute</SikaButton>
+          </div>
+          {disputeMsg && <p className="text-xs font-semibold text-[#0F3D2E]">{disputeMsg}</p>}
+        </form>
+      </SikaCard>
     </div>
   );
 }
