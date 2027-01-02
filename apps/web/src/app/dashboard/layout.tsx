@@ -5,6 +5,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
 import { AdinkraDiamond, KenteStripe, TestModeBanner } from '@sika/ui';
 import { DashboardProvider, useDashboard } from '@/components/dashboard-context';
+import { LegalReacceptBanner } from '@/components/legal-reaccept-banner';
 import { bffFetch } from '@/lib/browser-api';
 
 const NAV_ITEMS = [
@@ -52,6 +53,7 @@ function DashboardShell({ children }: { children: ReactNode }) {
     <div className="min-h-screen flex flex-col">
       <KenteStripe />
       <TestModeBanner livemode={livemode} />
+      <LegalReacceptBanner />
 
       <header
         className="border-b px-4 sm:px-6 py-3 flex items-center justify-between gap-4"

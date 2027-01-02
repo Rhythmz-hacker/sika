@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { CURRENT_LEGAL_VERSIONS } from '@sika/shared/legal';
 import { AdinkraDiamond, KenteStripe, SikaButton, SikaCard } from '@sika/ui';
 import { bffFetch } from '@/lib/browser-api';
 
@@ -19,6 +20,7 @@ export default function SignupPage() {
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [acceptedLegal, setAcceptedLegal] = useState(true);
 
   // Step 2: Business
   const [orgId, setOrgId] = useState('');
@@ -40,7 +42,14 @@ export default function SignupPage() {
     try {
       const res = await bffFetch<{ user?: { id: string }; message?: string }>('/api/auth/register', {
         method: 'POST',
-        body: JSON.stringify({ fullName, email, phone: phone || undefined, password }),
+        body: JSON.stringify({
+          fullName,
+          email,
+          phone: phone || undefined,
+          password,
+          acceptedTermsVersion: CURRENT_LEGAL_VERSIONS.terms,
+          acceptedPrivacyVersion: CURRENT_LEGAL_VERSIONS.privacy,
+        }),
       });
       if (!res.ok) {
         setError(res.data?.message ?? 'Could not create account');
@@ -213,7 +222,27 @@ export default function SignupPage() {
                   className="w-full min-h-[44px] px-3 rounded-xl border bg-white"
                 />
               </label>
-              <SikaButton type="submit" disabled={loading} className="w-full">
+              <label className="flex items-start gap-2.5 min-h-[44px] py-1 cursor-pointer text-xs">
+                <input
+                  type="checkbox"
+                  required
+                  checked={acceptedLegal}
+                  onChange={(e) => setAcceptedLegal(e.target.checked)}
+                  className="mt-0.5 h-5 w-5 shrink-0"
+                />
+                <span>
+                  I accept the{' '}
+                  <Link href="/terms" className="underline font-semibold" target="_blank">
+                    Terms of Service ({CURRENT_LEGAL_VERSIONS.terms})
+                  </Link>{' '}
+                  and{' '}
+                  <Link href="/privacy" className="underline font-semibold" target="_blank">
+                    Privacy Policy ({CURRENT_LEGAL_VERSIONS.privacy})
+                  </Link>
+                  .
+                </span>
+              </label>
+              <SikaButton type="submit" disabled={loading || !acceptedLegal} className="w-full">
                 {loading ? 'Creating account...' : 'Continue to Business'}
               </SikaButton>
             </form>

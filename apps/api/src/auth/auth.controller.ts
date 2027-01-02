@@ -50,6 +50,8 @@ export class AuthController {
       email?: string;
       password?: string;
       deviceFingerprint?: string;
+      acceptedTermsVersion?: string;
+      acceptedPrivacyVersion?: string;
     },
     @Req() req: Request,
   ) {
@@ -160,6 +162,19 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   me(@CurrentUser() user: AuthenticatedUser) {
     return this.authService.getMe(user.userId);
+  }
+
+  @Get('legal-status')
+  @UseGuards(JwtAuthGuard)
+  legalStatus(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.getLegalStatus(user.userId);
+  }
+
+  @Post('legal-accept')
+  @HttpCode(200)
+  @UseGuards(JwtAuthGuard)
+  legalAccept(@CurrentUser() user: AuthenticatedUser, @Req() req: Request) {
+    return this.authService.acceptLegalVersions(user.userId, req.ip, req.headers['user-agent']);
   }
 
   @Post('wallet-pin')

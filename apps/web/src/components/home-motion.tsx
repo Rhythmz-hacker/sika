@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { formatMinor } from '@sika/shared/money';
 import { AdinkraDiamond, KenteStripe, SikaCard } from '@sika/ui';
 import { computeCalculatorPesewas, SIKA_PRICING_CONFIG } from '@/lib/pricing-config';
+import { SikaFooter } from '@/components/sika-footer';
 
 const MARQUEE_ITEMS = [
   { name: 'MTN MoMo', color: '#E2A72E' },
@@ -517,17 +518,7 @@ export function HomeMotionExperience() {
         </section>
       </main>
 
-      <footer className="border-t py-6 px-4 text-xs" style={{ borderColor: '#DDD2BE' }}>
-        <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-4">
-          <span>Akwaaba · Sika Ghana</span>
-          <div className="flex gap-4">
-            <Link href="/terms" className="underline">Terms (draft)</Link>
-            <Link href="/privacy" className="underline">Privacy (draft)</Link>
-            <Link href="/contact" className="underline">Contact</Link>
-            <Link href="/partners/apply" className="underline">Partners</Link>
-          </div>
-        </div>
-      </footer>
+      <SikaFooter />
     </div>
   );
 }

@@ -14,7 +14,7 @@ import jwt from 'jsonwebtoken';
 import type pg from 'pg';
 import { Redis } from 'ioredis';
 import { withTransaction } from '@sika/ledger';
-import { hashForLookup, normalizeGhanaPhone } from '@sika/shared';
+import { CURRENT_LEGAL_VERSIONS, hashForLookup, normalizeGhanaPhone } from '@sika/shared';
 import { loadConfig } from '../config.js';
 import { PG_POOL } from '../database/database.module.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
@@ -112,6 +112,8 @@ export class AuthService implements OnModuleInit {
     email?: string;
     password?: string;
     deviceFingerprint?: string;
+    acceptedTermsVersion?: string;
+    acceptedPrivacyVersion?: string;
     ip?: string;
     userAgent?: string;
   }): Promise<{
@@ -164,6 +166,20 @@ export class AuthService implements OnModuleInit {
             userId: user.id as string,
             eventId: `register:${user.id}`,
           });
+        }
+        if (input.acceptedTermsVersion) {
+          await client.query(
+            `INSERT INTO sika.terms_acceptances (user_id, document, version, ip, user_agent)
+             VALUES ($1, 'terms', $2, $3::inet, $4)`,
+            [user.id, input.acceptedTermsVersion, input.ip ?? null, input.userAgent ?? null],
+          );
+        }
+        if (input.acceptedPrivacyVersion) {
+          await client.query(
+            `INSERT INTO sika.terms_acceptances (user_id, document, version, ip, user_agent)
+             VALUES ($1, 'privacy', $2, $3::inet, $4)`,
+            [user.id, input.acceptedPrivacyVersion, input.ip ?? null, input.userAgent ?? null],
+          );
         }
         return { user, tokens };
       });
@@ -1047,5 +1063,41 @@ export class AuthService implements OnModuleInit {
       refreshToken,
       expiresIn: accessTtl,
     };
+  }
+
+  async getLegalStatus(userId: string) {
+    const res = await this.pool.query<{ document: string; version: string }>(
+      `SELECT DISTINCT ON (document) document, version
+       FROM sika.terms_acceptances
+       WHERE user_id = $1 AND document IN ('terms', 'privacy')
+       ORDER BY document, accepted_at DESC`,
+      [userId],
+    );
+    const byDoc = new Map(res.rows.map((r) => [r.document, r.version]));
+    const missing: string[] = [];
+    if (byDoc.get('terms') !== CURRENT_LEGAL_VERSIONS.terms) missing.push('terms');
+    if (byDoc.get('privacy') !== CURRENT_LEGAL_VERSIONS.privacy) missing.push('privacy');
+    return {
+      currentVersions: CURRENT_LEGAL_VERSIONS,
+      needsReaccept: missing.length > 0,
+      missing,
+    };
+  }
+
+  async acceptLegalVersions(userId: string, ip?: string, userAgent?: string) {
+    await withTransaction(this.pool, async (client) => {
+      await client.query(
+        `INSERT INTO sika.terms_acceptances (user_id, document, version, ip, user_agent)
+         VALUES ($1, 'terms', $2, $3::inet, $4), ($1, 'privacy', $5, $3::inet, $4)`,
+        [
+          userId,
+          CURRENT_LEGAL_VERSIONS.terms,
+          ip ?? null,
+          userAgent ?? null,
+          CURRENT_LEGAL_VERSIONS.privacy,
+        ],
+      );
+    });
+    return { accepted: true, versions: CURRENT_LEGAL_VERSIONS };
   }
 }

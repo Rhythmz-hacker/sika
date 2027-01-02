@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { KenteStripe, SikaButton, SikaCard } from '@sika/ui';
+import { SikaFooter } from '@/components/sika-footer';
 
 export default function ContactPage() {
   const [name, setName] = useState('');
@@ -34,13 +35,19 @@ export default function ContactPage() {
   }
 
   return (
-    <div className="min-h-screen" style={{ backgroundColor: '#F3EBDD', color: '#14201B' }}>
+    <div className="min-h-[100dvh] flex flex-col" style={{ backgroundColor: '#F3EBDD', color: '#14201B' }}>
       <KenteStripe />
-      <main className="max-w-xl mx-auto p-6 space-y-6">
+      <main className="flex-1 max-w-xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
         <Link href="/" className="text-sm font-semibold underline inline-flex items-center min-h-[44px]">
           ← Back to Sika
         </Link>
         <h1 className="text-3xl font-bold">Contact Sika</h1>
+        <SikaCard className="text-sm space-y-1.5">
+          <p><strong>Business address:</strong> [BUSINESS_ADDRESS]</p>
+          <p><strong>Support email:</strong> [SUPPORT_EMAIL]</p>
+          <p><strong>Phone:</strong> [SUPPORT_PHONE]</p>
+          <p><strong>Hours:</strong> [SUPPORT_HOURS]</p>
+        </SikaCard>
         <SikaCard>
           <form onSubmit={handleSubmit} className="space-y-4">
             {/* Honeypot field hidden from humans */}
@@ -108,6 +115,7 @@ export default function ContactPage() {
           </form>
         </SikaCard>
       </main>
+      <SikaFooter />
     </div>
   );
 }

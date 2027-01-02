@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useState, type FormEvent } from 'react';
+import { CURRENT_LEGAL_VERSIONS } from '@sika/shared/legal';
 import { AdinkraDiamond, KenteStripe, SikaButton, SikaCard } from '@sika/ui';
 import { bffFetch } from '@/lib/browser-api';
 
@@ -13,6 +14,7 @@ export default function DeveloperSignupPage() {
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [projectName, setProjectName] = useState('');
+  const [acceptedLegal, setAcceptedLegal] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -23,7 +25,14 @@ export default function DeveloperSignupPage() {
     try {
       const regRes = await bffFetch<{ user: { id: string } }>('/api/auth/register', {
         method: 'POST',
-        body: JSON.stringify({ fullName, email, phone, password }),
+        body: JSON.stringify({
+          fullName,
+          email,
+          phone,
+          password,
+          acceptedTermsVersion: CURRENT_LEGAL_VERSIONS.terms,
+          acceptedPrivacyVersion: CURRENT_LEGAL_VERSIONS.privacy,
+        }),
       });
       if (!regRes.ok) {
         setError((regRes.data as { message?: string })?.message ?? 'Registration failed');
@@ -140,7 +149,27 @@ export default function DeveloperSignupPage() {
                   style={{ borderColor: '#DDD2BE' }}
                 />
               </div>
-              <SikaButton type="submit" disabled={busy} className="w-full">
+              <label className="flex items-start gap-2.5 min-h-[44px] py-1 cursor-pointer text-xs">
+                <input
+                  type="checkbox"
+                  required
+                  checked={acceptedLegal}
+                  onChange={(e) => setAcceptedLegal(e.target.checked)}
+                  className="mt-0.5 h-5 w-5 shrink-0"
+                />
+                <span>
+                  I accept the{' '}
+                  <Link href="/terms" className="underline font-semibold" target="_blank">
+                    Terms of Service ({CURRENT_LEGAL_VERSIONS.terms})
+                  </Link>{' '}
+                  and{' '}
+                  <Link href="/privacy" className="underline font-semibold" target="_blank">
+                    Privacy Policy ({CURRENT_LEGAL_VERSIONS.privacy})
+                  </Link>
+                  .
+                </span>
+              </label>
+              <SikaButton type="submit" disabled={busy || !acceptedLegal} className="w-full">
                 {busy ? 'Creating sandbox...' : 'Open Developer Console'}
               </SikaButton>
             </form>
