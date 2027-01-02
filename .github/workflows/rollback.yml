@@ -1,0 +1,48 @@
+name: Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Service to roll back
+        required: true
+        type: choice
+        options:
+          - all
+          - api
+          - worker
+          - web
+      tag:
+        description: Target image tag (e.g. sha-1a2b3c4)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Roll back Coolify deployment
+        env:
+          COOLIFY_URL: ${{ secrets.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_UUID_API: ${{ secrets.COOLIFY_UUID_API }}
+          COOLIFY_UUID_WORKER: ${{ secrets.COOLIFY_UUID_WORKER }}
+          COOLIFY_UUID_WEB: ${{ secrets.COOLIFY_UUID_WEB }}
+          API_HEALTH_URL: ${{ vars.API_HEALTH_URL }}
+          WEB_VERSION_URL: ${{ vars.WEB_VERSION_URL }}
+          IMAGE_TAG: ${{ inputs.tag }}
+          DEPLOY_MIGRATE: 'false'
+          DEPLOY_API: ${{ inputs.app == 'all' || inputs.app == 'api' }}
+          DEPLOY_WORKER: ${{ inputs.app == 'all' || inputs.app == 'worker' }}
+          DEPLOY_WEB: ${{ inputs.app == 'all' || inputs.app == 'web' }}
+        run: |
+          EXPECTED="${IMAGE_TAG#sha-}"
+          export EXPECTED_VERSION="$EXPECTED"
+          node scripts/coolify-deploy.mjs
