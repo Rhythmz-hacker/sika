@@ -8,10 +8,11 @@ import {
   Post,
   Query,
   UploadedFile,
+  UploadedFiles,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { AnyFilesInterceptor, FileInterceptor } from '@nestjs/platform-express';
 import type { AuthenticatedUser } from '../auth/auth.types.js';
 import { CurrentUser, JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { HelpCenterService } from './help-center.service.js';
@@ -37,21 +38,31 @@ export class HelpCenterController {
   @Post('payments/:reference/dispute')
   @HttpCode(201)
   @RequireOrgRoles('owner', 'admin', 'finance', 'support')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024 } }))
+  @UseInterceptors(AnyFilesInterceptor({ limits: { files: 5, fileSize: 10 * 1024 * 1024 } }))
   raiseDispute(
     @Param('orgId') orgId: string,
     @Param('reference') reference: string,
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: { reason?: string },
-    @UploadedFile() file?: { buffer: Buffer; originalname: string; mimetype: string },
+    @UploadedFiles() files?: Array<{ buffer: Buffer; originalname: string; mimetype: string }>,
   ) {
     return this.help.raiseDisputeWithEvidence(
       orgId,
       reference,
       user.userId,
       body.reason ?? '',
-      file,
+      files ?? [],
     );
+  }
+
+  @Get('payments/:reference/dispute-evidence')
+  @RequireOrgRoles('owner', 'admin', 'finance', 'support', 'viewer')
+  disputeEvidenceUrl(
+    @Param('orgId') orgId: string,
+    @Param('reference') reference: string,
+    @Query('key') key: string,
+  ) {
+    return this.help.getDisputeEvidenceDownloadUrl(orgId, reference, key ?? '');
   }
 
   @Get('payout-tracker')

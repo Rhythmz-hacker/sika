@@ -1,4 +1,4 @@
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
   Inject,
@@ -333,8 +333,11 @@ export class HelpCenterService {
     reference: string,
     userId: string,
     reason: string,
-    file?: { buffer: Buffer; originalname: string; mimetype: string },
+    files: Array<{ buffer: Buffer; originalname: string; mimetype: string }> = [],
   ) {
+    if (files.length > 5) {
+      throw new BadRequestException('Maximum 5 evidence files allowed per dispute');
+    }
     const payRes = await this.pool.query(
       `SELECT id, amount_minor, currency, payer_phone_e164 FROM sika.payments WHERE organization_id = $1 AND reference = $2`,
       [orgId, reference],
@@ -342,11 +345,11 @@ export class HelpCenterService {
     if (payRes.rowCount === 0) throw new NotFoundException('Payment not found');
     const payment = payRes.rows[0]!;
 
-    let evidenceKey: string | null = null;
-    if (file) {
-      const key = `disputes/${orgId}/${reference}-${Date.now()}`;
-      const up = await this.storage.uploadPrivateKycDocument(key, file.buffer);
-      evidenceKey = up.storageKey;
+    const evidenceKeys: string[] = [];
+    for (const f of files) {
+      const key = `disputes/${orgId}/${reference}/${randomUUID()}`;
+      const up = await this.storage.uploadPrivateKycDocument(key, f.buffer);
+      evidenceKeys.push(up.storageKey);
     }
 
     const dispRes = await this.pool.query(
@@ -360,12 +363,12 @@ export class HelpCenterService {
         'merchant_evidence_submitted',
         JSON.stringify({
           reason: reason?.trim() || 'Merchant dispute / evidence submission',
-          evidenceKey,
+          evidenceKey: evidenceKeys[0] ?? null,
+          evidenceKeys,
         }),
       ],
     );
 
-    // Also create a linked support ticket for SLA tracking
     const ticket = await this.createTicket(
       orgId,
       userId,
@@ -378,7 +381,24 @@ export class HelpCenterService {
       },
     );
 
-    return { dispute: dispRes.rows[0], ticket, evidenceKey };
+    return { dispute: dispRes.rows[0], ticket, evidenceKey: evidenceKeys[0] ?? null, evidenceKeys };
+  }
+
+  async getDisputeEvidenceDownloadUrl(orgId: string, reference: string, key: string) {
+    if (!key?.trim()) throw new BadRequestException('key is required');
+    const res = await this.pool.query(
+      `SELECT d.id
+       FROM sika.disputes d
+       JOIN sika.payments p ON p.id = d.payment_id
+       WHERE p.organization_id = $1
+         AND p.reference = $2
+         AND (d.evidence->>'evidenceKey' = $3 OR (d.evidence->'evidenceKeys') ? $3)
+       LIMIT 1`,
+      [orgId, reference, key],
+    );
+    if (res.rowCount === 0) throw new NotFoundException('Dispute evidence not found');
+    const url = await this.storage.getSignedViewUrl(key, 300); // 5-minute expiry
+    return { url, expiresInSeconds: 300 };
   }
 
   /**

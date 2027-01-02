@@ -1,7 +1,9 @@
-import { randomBytes } from 'node:crypto';
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import { createHash, randomBytes } from 'node:crypto';
+import { BadRequestException, HttpException, HttpStatus, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type pg from 'pg';
+import type { Redis } from 'ioredis';
 import { PG_POOL } from '../database/database.module.js';
+import { REDIS_CLIENT } from '../redis/redis.module.js';
 
 export type ComponentStatus = 'operational' | 'degraded' | 'down';
 
@@ -16,7 +18,10 @@ interface ThresholdRow {
 
 @Injectable()
 export class StatusService {
-  constructor(@Inject(PG_POOL) private readonly pool: pg.Pool) {}
+  constructor(
+    @Inject(PG_POOL) private readonly pool: pg.Pool,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+  ) {}
 
   private computeComponentStatus(
     successPct: number,
@@ -208,18 +213,66 @@ export class StatusService {
     };
   }
 
-  async subscribe(emailRaw: string) {
+  async subscribe(emailRaw: string, ip?: string) {
     const email = (emailRaw ?? '').trim().toLowerCase();
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || /[\r\n]/.test(email)) {
       throw new BadRequestException('Please enter a valid email address');
     }
-    const token = randomBytes(24).toString('hex');
+
+    const ipKey = `sika:status:rl:ip:${ip || 'unknown'}`;
+    const emailKey = `sika:status:rl:email:${email}`;
+    const [ipCnt, emailCnt] = await Promise.all([this.redis.incr(ipKey), this.redis.incr(emailKey)]);
+    if (ipCnt === 1) await this.redis.expire(ipKey, 3600);
+    if (emailCnt === 1) await this.redis.expire(emailKey, 3600);
+    if (ipCnt > 5 || emailCnt > 5) {
+      throw new HttpException('Too many subscription attempts. Please try again later.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+
+    const confirmToken = randomBytes(24).toString('hex');
+    const confirmTokenHash = createHash('sha256').update(confirmToken).digest('hex');
+    const unsubToken = randomBytes(24).toString('hex');
+
     await this.pool.query(
-      `INSERT INTO sika.status_subscribers (email, verified, unsubscribe_token)
-       VALUES ($1, true, $2)
-       ON CONFLICT (email) DO NOTHING`,
-      [email, token],
+      `INSERT INTO sika.status_subscribers (email, verified, confirm_token_hash, unsubscribe_token, unsubscribed_at)
+       VALUES ($1, false, $2, $3, NULL)
+       ON CONFLICT (email) DO UPDATE
+         SET confirm_token_hash = EXCLUDED.confirm_token_hash,
+             unsubscribed_at = NULL`,
+      [email, confirmTokenHash, unsubToken],
     );
-    return { subscribed: true };
+
+    const isTest = process.env.NODE_ENV === 'test';
+    return {
+      subscribed: true,
+      pendingConfirmation: true,
+      ...(isTest ? { confirmToken, unsubscribeToken: unsubToken } : {}),
+    };
+  }
+
+  async confirmSubscription(token: string) {
+    if (!token?.trim()) throw new BadRequestException('token is required');
+    const hash = createHash('sha256').update(token.trim()).digest('hex');
+    const res = await this.pool.query(
+      `UPDATE sika.status_subscribers
+       SET verified = true, confirm_token_hash = NULL, unsubscribed_at = NULL
+       WHERE confirm_token_hash = $1
+       RETURNING id`,
+      [hash],
+    );
+    if (res.rowCount === 0) throw new NotFoundException('Invalid or expired confirmation token');
+    return { confirmed: true };
+  }
+
+  async unsubscribe(token: string) {
+    if (!token?.trim()) throw new BadRequestException('token is required');
+    const res = await this.pool.query(
+      `UPDATE sika.status_subscribers
+       SET verified = false, unsubscribed_at = now()
+       WHERE unsubscribe_token = $1
+       RETURNING id`,
+      [token.trim()],
+    );
+    if (res.rowCount === 0) throw new NotFoundException('Invalid unsubscribe token');
+    return { unsubscribed: true };
   }
 }

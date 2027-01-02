@@ -1,15 +1,20 @@
-import { createHash, randomInt } from 'node:crypto';
+import { randomInt } from 'node:crypto';
 import {
   BadRequestException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import type pg from 'pg';
+import type { Redis } from 'ioredis';
 import { withTransaction } from '@sika/ledger';
-import { normalizeGhanaPhone } from '@sika/shared';
+import { hashForLookup, normalizeGhanaPhone } from '@sika/shared';
+import { loadConfig } from '../config.js';
 import { PG_POOL } from '../database/database.module.js';
+import { REDIS_CLIENT } from '../redis/redis.module.js';
 
 function maskPhone(phone: string | null): string | null {
   if (!phone) return null;
@@ -26,13 +31,33 @@ function maskEmail(email: string | null): string | null {
 
 @Injectable()
 export class ControlStep11Service {
-  constructor(@Inject(PG_POOL) private readonly pool: pg.Pool) {}
+  private readonly config = loadConfig();
+
+  constructor(
+    @Inject(PG_POOL) private readonly pool: pg.Pool,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+  ) {}
+
+  hashPhone(phoneE164: string, keyOverride?: string): string {
+    return hashForLookup(phoneE164, keyOverride ?? this.config.phoneHashKey);
+  }
 
   // =========================================================================
   // A. CUSTOMER 360 — PHONE-FIRST
   // =========================================================================
 
-  async getCustomer360(phoneInput: string, platformRole: string, platformRoles: string[]) {
+  async getCustomer360(
+    phoneInput: string,
+    staffUserId: string,
+    platformRole: string,
+    platformRoles: string[],
+    reason: 'incoming_call' | 'ticket' | 'investigation' = 'incoming_call',
+  ) {
+    const allowedReasons = new Set(['incoming_call', 'ticket', 'investigation']);
+    if (!allowedReasons.has(reason)) {
+      throw new BadRequestException('reason must be incoming_call, ticket, or investigation');
+    }
+
     let phoneE164: string;
     try {
       phoneE164 = normalizeGhanaPhone(phoneInput);
@@ -40,11 +65,32 @@ export class ControlStep11Service {
       throw new BadRequestException('Please enter a valid Ghana phone number');
     }
 
+    // Rate limit per staff user: 60 lookups/hour
+    const rlKey = `sika:c360:rl:${staffUserId}`;
+    const count = await this.redis.incr(rlKey);
+    if (count === 1) await this.redis.expire(rlKey, 3600);
+    if (count > 60) {
+      throw new HttpException('Customer 360 lookup rate limit exceeded (60/hour)', HttpStatus.TOO_MANY_REQUESTS);
+    }
+
+    const phoneHash = this.hashPhone(phoneE164);
+
+    await this.pool.query(
+      `INSERT INTO sika.audit_logs (actor_type, actor_id, action, entity_type, after)
+       VALUES ('user', $1, 'control.customer360_lookup', 'customer_phone', $2::jsonb)`,
+      [staffUserId, JSON.stringify({ phoneHash, reason, hourlyCount: count })],
+    );
+    if (count >= 40) {
+      await this.pool.query(
+        `INSERT INTO sika.audit_logs (actor_type, actor_id, action, entity_type, after)
+         VALUES ('system', $1, 'control.customer360_unusual_volume', 'staff_user', $2::jsonb)`,
+        [staffUserId, JSON.stringify({ hourlyCount: count, threshold: 40 })],
+      );
+    }
+
     const maskPii = platformRole === 'support';
     const roles = new Set(platformRoles.length > 0 ? platformRoles : [platformRole]);
     const hasAny = (...allowed: string[]) => allowed.some((r) => roles.has(r));
-
-    const phoneHash = createHash('sha256').update(phoneE164).digest('hex');
 
     const [
       paymentsRes,
@@ -211,18 +257,18 @@ export class ControlStep11Service {
   async addCustomerToWatchlist(staffUserId: string, body: { phone: string; reason: string }) {
     const phoneE164 = normalizeGhanaPhone(body.phone);
     if (!body.reason?.trim()) throw new BadRequestException('Reason is required');
-    const phoneHash = createHash('sha256').update(phoneE164).digest('hex');
+    const phoneHash = this.hashPhone(phoneE164);
     const res = await this.pool.query(
-      `INSERT INTO sika.blocklist_entries (kind, value_hash, reason, added_by)
-       VALUES ('phone', $1, $2, $3)
-       ON CONFLICT (kind, value_hash) DO UPDATE SET reason = EXCLUDED.reason
+      `INSERT INTO sika.blocklist_entries (kind, value_hash, reason, added_by, hash_algo)
+       VALUES ('phone', $1, $2, $3, 'hmac_sha256')
+       ON CONFLICT (kind, value_hash) DO UPDATE SET reason = EXCLUDED.reason, hash_algo = 'hmac_sha256'
        RETURNING *`,
       [phoneHash, body.reason.trim(), staffUserId],
     );
     await this.pool.query(
       `INSERT INTO sika.audit_logs (actor_type, actor_id, action, entity_type, entity_id, after)
        VALUES ('user', $1, 'control.customer360_watchlist_added', 'blocklist_entry', $2, $3::jsonb)`,
-      [staffUserId, res.rows[0]?.id ?? null, JSON.stringify({ phone: phoneE164, reason: body.reason.trim() })],
+      [staffUserId, res.rows[0]?.id ?? null, JSON.stringify({ phoneHash, reason: body.reason.trim() })],
     );
     return res.rows[0] ?? { kind: 'phone', value_hash: phoneHash };
   }
@@ -318,7 +364,8 @@ export class ControlStep11Service {
   }
 
   async listRegulatoryReports(platformRoles: string[]) {
-    const canViewStr = platformRoles.includes('super_admin') || platformRoles.includes('risk_analyst');
+    // STR register is strictly Compliance Officer (super_admin) only — omit completely for others (no tipping-off)
+    const isComplianceOfficer = platformRoles.includes('super_admin');
     const res = await this.pool.query(
       `SELECT r.id, r.template_id, t.code AS template_code, t.name AS template_name, t.regulator,
               r.period_month, r.status, r.prepared_at, r.reviewed_at, r.approved_at,
@@ -326,18 +373,11 @@ export class ControlStep11Service {
               r.payload
        FROM sika.regulatory_reports r
        JOIN sika.regulatory_report_templates t ON t.id = r.template_id
+       ${isComplianceOfficer ? '' : "WHERE t.code != 'fic_monthly_str_register'"}
        ORDER BY r.period_month DESC, r.created_at DESC
        LIMIT 50`,
     );
-    return res.rows.map((row) => {
-      if (row.template_code === 'fic_monthly_str_register' && !canViewStr) {
-        return {
-          ...row,
-          payload: { redacted: true, message: 'STR register is restricted to Compliance Officer / Risk Analyst' },
-        };
-      }
-      return row;
-    });
+    return res.rows;
   }
 
   async generateRegulatoryReport(
@@ -355,12 +395,8 @@ export class ControlStep11Service {
     if (tRes.rowCount === 0) throw new NotFoundException('Template not found');
     const tpl = tRes.rows[0]!;
 
-    if (
-      tpl.code === 'fic_monthly_str_register' &&
-      !platformRoles.includes('super_admin') &&
-      !platformRoles.includes('risk_analyst')
-    ) {
-      throw new ForbiddenException('STR register can only be generated by Compliance Officer or Risk Analyst');
+    if (tpl.code === 'fic_monthly_str_register' && !platformRoles.includes('super_admin')) {
+      throw new ForbiddenException('STR register is restricted to Compliance Officer');
     }
 
     const startDate = `${body.periodMonth}-01`;
@@ -488,6 +524,9 @@ export class ControlStep11Service {
         throw new ForbiddenException('Only Compliance Officer (super_admin) can approve regulatory reports');
       }
       if (report.status !== 'reviewed') throw new BadRequestException('Report must be reviewed before approval');
+      if (report.prepared_by === staffUserId) {
+        throw new ForbiddenException('Preparer cannot approve their own regulatory report');
+      }
       const upd = await this.pool.query(
         `UPDATE sika.regulatory_reports
          SET status = 'approved', approved_by = $1, approved_at = now(), notes = COALESCE($2, notes)

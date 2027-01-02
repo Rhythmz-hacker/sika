@@ -6,6 +6,7 @@ export interface AppConfig {
   jwtAccessSecret: string;
   jwtRefreshSecret: string;
   hashPepper: string;
+  phoneHashKey: string;
   encryptionKeyHex: string;
   consumerWalletLiveEnabled: boolean;
   otpConsoleStub: boolean;
@@ -87,6 +88,7 @@ export function loadConfig(): AppConfig {
       jwtAccessSecret,
       jwtRefreshSecret,
       hashPepper,
+      phoneHashKey: process.env.PHONE_HASH_KEY?.trim() || hashPepper,
       encryptionKeyHex,
       consumerWalletLiveEnabled: process.env.CONSUMER_WALLET_LIVE_ENABLED === 'true',
       otpConsoleStub: false,
@@ -122,6 +124,7 @@ export function loadConfig(): AppConfig {
     jwtRefreshSecret:
       process.env.JWT_REFRESH_SECRET ?? 'sika-dev-jwt-refresh-secret-change-in-production',
     hashPepper: process.env.HASH_PEPPER ?? 'sika-dev-pepper-change-in-production',
+    phoneHashKey: process.env.PHONE_HASH_KEY ?? 'sika-dev-phone-hash-key-change-in-production',
     encryptionKeyHex:
       process.env.ENCRYPTION_KEY_HEX ??
       '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',

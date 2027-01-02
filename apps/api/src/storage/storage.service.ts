@@ -86,11 +86,21 @@ export class StorageService {
     }
   }
 
+  async scanFileForViruses(buffer: Buffer): Promise<{ clean: boolean; engine: string }> {
+    // Virus-scan hook (stub adapter until ClamAV / cloud AV scanner is attached)
+    const eicar = 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE';
+    if (buffer.includes(eicar)) {
+      throw new BadRequestException('File rejected by virus scan');
+    }
+    return { clean: true, engine: 'stub-av-v1' };
+  }
+
   async uploadPrivateKycDocument(
     key: string,
     buffer: Buffer,
-  ): Promise<{ storageKey: string; sha256: string; contentType: string }> {
+  ): Promise<{ storageKey: string; sha256: string; contentType: string; ext: 'jpg' | 'png' | 'pdf' }> {
     const detected = detectAllowedKycFileType(buffer);
+    await this.scanFileForViruses(buffer);
     const sha256 = createHash('sha256').update(buffer).digest('hex');
 
     await this.ensurePrivateBucket();
@@ -107,6 +117,7 @@ export class StorageService {
       storageKey: key,
       sha256,
       contentType: detected.contentType,
+      ext: detected.ext,
     };
   }
 

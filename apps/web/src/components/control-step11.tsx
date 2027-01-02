@@ -43,6 +43,7 @@ interface Customer360Data {
 
 export function ControlCustomer360Panel({ initialPhone = '' }: { initialPhone?: string }) {
   const [phoneInput, setPhoneInput] = useState(initialPhone);
+  const [reason, setReason] = useState<'incoming_call' | 'ticket' | 'investigation'>('incoming_call');
   const [data, setData] = useState<Customer360Data | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -56,7 +57,7 @@ export function ControlCustomer360Panel({ initialPhone = '' }: { initialPhone?: 
     setError(null);
     setNotice(null);
     const res = await bffFetch<Customer360Data>(
-      `/api/proxy/control/customers/360?phone=${encodeURIComponent(phone.trim())}`,
+      `/api/proxy/control/customers/360?phone=${encodeURIComponent(phone.trim())}&reason=${reason}`,
     );
     if (!res.ok) {
       setError((res.data as { message?: string })?.message ?? 'Lookup failed');
@@ -153,6 +154,17 @@ export function ControlCustomer360Panel({ initialPhone = '' }: { initialPhone?: 
             className="flex-1 min-h-[44px] px-3 rounded-xl border bg-white text-sm"
             style={{ borderColor: '#DDD2BE' }}
           />
+          <select
+            aria-label="Lookup reason"
+            value={reason}
+            onChange={(e) => setReason(e.target.value as 'incoming_call' | 'ticket' | 'investigation')}
+            className="min-h-[44px] px-3 rounded-xl border bg-white text-sm"
+            style={{ borderColor: '#DDD2BE' }}
+          >
+            <option value="incoming_call">Incoming call</option>
+            <option value="ticket">Support ticket</option>
+            <option value="investigation">Investigation</option>
+          </select>
           <SikaButton type="submit">Load Customer 360</SikaButton>
         </form>
       </SikaCard>

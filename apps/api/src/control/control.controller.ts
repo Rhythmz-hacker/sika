@@ -873,11 +873,17 @@ export class ControlController {
   // ---- Step 11A: Customer 360 (Phone-First) ----
   @Get('customers/360')
   @RequirePlatformRoles('support', 'risk_analyst', 'finance', 'ops_admin', 'super_admin')
-  customer360(@Query('phone') phone: string, @CurrentUser() user: AuthenticatedUser) {
+  customer360(
+    @Query('phone') phone: string,
+    @Query('reason') reason: 'incoming_call' | 'ticket' | 'investigation' | undefined,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
     return this.step11.getCustomer360(
       phone ?? '',
+      user.userId,
       user.platformRole,
       user.platformRoles ?? [user.platformRole],
+      reason ?? 'incoming_call',
     );
   }
 
